@@ -1,9 +1,9 @@
 import json
-import multiprocessing as mp
 import os
 import shutil
 import tempfile
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from time import sleep
 from typing import Iterator, Sequence
@@ -376,7 +376,7 @@ def download_images(
     :param `dest_folder`: The path to download files into.
     :param `filestems`: Specify the name of each downloaded file instead of the default.
     :param `headers`: Request headers
-    :param `threads`: The number of processes to open
+    :param `threads`: Maximum concurrent image downloads
     :param `panel_size`: If provided as `(height, width)`, resize each image to
     fill that exact size and crop the overflow before the download job completes.
     :param `image_format`: If provided as `jpg` or `png`, convert downloaded images
@@ -402,8 +402,23 @@ def download_images(
             _, ext = os.path.splitext(urllib.parse.urlparse(url).path)
         map_pool.append((url, dest_folder, f"{stem}{ext}", headers, panel_size, image_format))
 
-    with mp.Pool(threads) as pool:
-        yield from pool.imap_unordered(async_download_image, map_pool)
+    if threads < 1:
+        raise ValueError("threads must be positive")
+    # Callers include threaded servers that keep reading stdin. Forking there
+    # can inherit a locked stdin and hang the entire pool during bootstrap.
+    if len(map_pool) <= 1 or threads == 1:
+        for task in map_pool:
+            yield async_download_image(task)
+        return
+    pool = ThreadPoolExecutor(max_workers=min(threads, len(map_pool)))
+    try:
+        pending = [pool.submit(async_download_image, task) for task in map_pool]
+        for future in as_completed(pending):
+            yield future.result()
+    finally:
+        # A caller may remove its output directory as soon as the iterator
+        # raises. Cancel queued tasks and wait for any active writes to finish.
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def download_images_as_panels(
