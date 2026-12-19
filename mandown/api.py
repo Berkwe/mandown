@@ -250,6 +250,7 @@ def download_progress(
     start: int | None = None,
     end: int | None = None,
     threads: int = 4,
+    download_cover: bool = True,
     only_download_missing: bool = True,
     raise_on_failed_download: bool = True,
     panel_size: io.PanelSize | None = None,
@@ -268,6 +269,7 @@ def download_progress(
     :param `end`: The last chapter to download (zero-indexed, exclusive).
     For MangaDex, this is the real chapter number and is inclusive.
     :param `threads`: The number of threads to use
+    :param `download_cover`: Fetch the series cover in addition to chapter images.
     :param `only_download_missing`: If `True`, do not download
     images already in the destination path
     :param `panel_size`: If provided as `(height, width)`, split each downloaded
@@ -297,7 +299,7 @@ def download_progress(
     io.save_comic(comic, full_path)
 
     # cover
-    if comic.metadata.cover_art:
+    if download_cover and comic.metadata.cover_art:
         for _ in io.download_images(
             [comic.metadata.cover_art],
             full_path,
