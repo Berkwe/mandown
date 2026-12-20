@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,6 +30,11 @@ AsyncDownloadImageInput = tuple[
     str | None,
 ]
 MAX_DOWNLOAD_ATTEMPTS = 3
+CURL_IMAGE_TIMEOUT = 20
+CURL_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+)
 
 
 def resize_image_to_panel_size(image_path: Path, panel_size: PanelSize) -> None:
@@ -281,17 +287,40 @@ def async_download_image(data: AsyncDownloadImageInput) -> None:
     part_file = dest_file.with_name(f"{dest_file.name}.part")
     last_error = ""
     for attempt in range(MAX_DOWNLOAD_ATTEMPTS):
-        res = RealRequests.get(url, headers=headers, timeout=20)
-        if res.status_code == 429:
+        try:
+            res = RealRequests.get(url, headers=headers, timeout=20)
+            response_content = res.content
+            status_code = res.status_code
+        except RealRequests.exceptions.RequestException as error:
+            response_content = (
+                _curl_download_image(url, headers)
+                if _is_webtoon_image_url(url, headers)
+                else None
+            )
+            status_code = 200 if response_content is not None else 0
+            if response_content is None:
+                last_error = str(error)
+                if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
+                    sleep(attempt + 1)
+                    continue
+                continue
+
+        if status_code in (403, 429) and _is_webtoon_image_url(url, headers):
+            curl_content = _curl_download_image(url, headers)
+            if curl_content is not None:
+                response_content = curl_content
+                status_code = 200
+        if status_code == 429:
+            last_error = "HTTP 429"
             sleep(attempt + 1)
             continue
-        if res.status_code >= 400:
-            last_error = f"HTTP {res.status_code}"
+        if status_code >= 400 or status_code == 0:
+            last_error = f"HTTP {status_code}"
             sleep(attempt + 1)
             continue
 
         with open(part_file, "wb") as file:
-            file.write(res.content)
+            file.write(response_content)
 
         try:
             _verify_image_file(part_file)
@@ -322,6 +351,51 @@ def async_download_image(data: AsyncDownloadImageInput) -> None:
 
     if panel_size is not None:
         resize_image_to_panel_size(dest_file, panel_size)
+
+
+def _is_webtoon_image_url(url: str, headers: dict[str, str] | None = None) -> bool:
+    host = urllib.parse.urlparse(url).hostname or ""
+    referer = (headers or {}).get("Referer", "")
+    return host.endswith("webtoon-phinf.pstatic.net") or "webtoons.com" in referer
+
+
+def _curl_download_image(
+    url: str, headers: dict[str, str] | None = None, timeout: int = CURL_IMAGE_TIMEOUT,
+) -> bytes | None:
+    """Download an image with curl HTTP/2 for hosts rejecting requests TLS.
+
+    The helper returns only successful 2xx bodies. It intentionally stays
+    private so callers retain the existing requests-first behavior.
+    """
+    command = [
+        "curl", "-sS", "-L", "--http2", "--compressed",
+        "--max-time", str(timeout), "-A", CURL_USER_AGENT,
+        "-e", (headers or {}).get("Referer", "https://webtoons.com/"),
+        "-w", "\n__MANDOWN_HTTP_CODE__%{http_code}", "-o", "-", url,
+    ]
+    for key, value in (headers or {}).items():
+        if key.lower() == "referer":
+            continue
+        command[1:1] = ["-H", f"{key}: {value}"]
+    try:
+        completed = subprocess.run(
+            command, check=False, capture_output=True, timeout=timeout + 5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    marker = b"\n__MANDOWN_HTTP_CODE__"
+    body, separator, status = completed.stdout.rpartition(marker)
+    if not separator:
+        return None
+    try:
+        status_code = int(status.strip())
+    except ValueError:
+        return None
+    if 200 <= status_code < 300:
+        return body
+    return None
 
 
 def convert_image_file(image_path: Path, image_format: str) -> Path:
