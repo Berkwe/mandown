@@ -148,3 +148,37 @@ def test_chapter_number_range_does_not_use_list_index() -> None:
 
     comic.set_chapter_range(start=29, end=30, by_chapter_number=True)
     assert [chapter.chapter_number for chapter in comic.chapters] == ["29", "30"]
+
+
+def test_webtoon_image_uses_curl_after_requests_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_image = tmp_path / "source.jpg"
+    Image.new("RGB", (80, 120), "red").save(source_image)
+    payload = source_image.read_bytes() + b"\n__MANDOWN_HTTP_CODE__200"
+    calls: list[list[str]] = []
+
+    def timeout_get(*args, **kwargs):
+        raise io.RealRequests.exceptions.Timeout("TLS handshake stalled")
+
+    def fake_curl(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout=payload, stderr=b"")
+
+    monkeypatch.setattr(io.RealRequests, "get", timeout_get)
+    monkeypatch.setattr(io.subprocess, "run", fake_curl)
+
+    io.async_download_image(
+        (
+            "https://webtoon-phinf.pstatic.net/page.jpg",
+            tmp_path,
+            "00001.jpg",
+            {"Referer": "https://www.webtoons.com/"},
+            None,
+            None,
+        )
+    )
+
+    assert (tmp_path / "00001.jpg").is_file()
+    assert calls and "--http2" in calls[0]
+    assert "https://www.webtoons.com/" in calls[0]
