@@ -241,3 +241,57 @@ def test_reyn() -> None:
         description=REYN_DESCRIPTION,
         cover_art="https://webtoon-phinf.pstatic.net/20230703_36/1688394256514spH74_JPEG/20f96dd9-008b-4fe9-bf68-4b6ed37e49f12435456437735264238.jpeg",
     )
+
+
+def test_request_uses_curl_fallback_after_requests_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    webtoons_source: WebtoonsSource,
+) -> None:
+    def timeout_get(*args, **kwargs):
+        raise requests.exceptions.Timeout("TLS handshake stalled")
+
+    monkeypatch.setattr("mandown.sources.source_webtoons.requests.get", timeout_get)
+    html = metadata_html()
+    payload = html + "\n__MANDOWN_HTTP_META__200\ttext/html; charset=UTF-8"
+    monkeypatch.setattr(
+        "mandown.sources.source_webtoons.subprocess.run",
+        lambda *args, **kwargs: __import__("subprocess").CompletedProcess(
+            args[0], 0, stdout=payload, stderr=""
+        ),
+    )
+
+    metadata = webtoons_source.fetch_metadata()
+
+    assert metadata.title == "Example"
+
+
+def test_chapter_images_use_validated_request_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    webtoons_source: WebtoonsSource,
+) -> None:
+    chapter = __import__("mandown.base", fromlist=["BaseChapter"]).BaseChapter(
+        "Episode 1", "https://www.webtoons.com/en/example/episode-1/viewer?episode_no=1"
+    )
+
+    def timeout_get(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("requests transport unavailable")
+
+    monkeypatch.setattr("mandown.sources.source_webtoons.requests.get", timeout_get)
+    html = (
+        '<div id="_imageList">'
+        '<img data-url="https://webtoon-phinf.pstatic.net/page-1.jpg">'
+        '<img src="https://webtoon-phinf.pstatic.net/page-2.jpg">'
+        '</div>'
+    )
+    payload = html + "\n__MANDOWN_HTTP_META__200\ttext/html"
+    monkeypatch.setattr(
+        "mandown.sources.source_webtoons.subprocess.run",
+        lambda *args, **kwargs: __import__("subprocess").CompletedProcess(
+            args[0], 0, stdout=payload, stderr=""
+        ),
+    )
+
+    assert webtoons_source.fetch_chapter_image_list(chapter) == [
+        "https://webtoon-phinf.pstatic.net/page-1.jpg",
+        "https://webtoon-phinf.pstatic.net/page-2.jpg",
+    ]
