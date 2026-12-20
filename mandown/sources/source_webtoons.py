@@ -4,6 +4,7 @@ Source file for webtoons.com
 # pylint: disable=invalid-name
 
 import re
+import subprocess
 import time
 from typing import Any
 from urllib.parse import urljoin
@@ -132,10 +133,16 @@ class WebtoonsSource(CommonSource):
         return chapters
 
     def fetch_chapter_image_list(self, chapter: BaseChapter) -> list[str]:
-        soup = BeautifulSoup(requests.get(chapter.url).text, "lxml")
+        # Webtoon viewer pages can stall with Python requests on some hosts.
+        # Reuse the same browser-like transport and content validation as the
+        # metadata/API requests instead of bypassing the fallback path here.
+        response = self._request(chapter.url, expected_content_type="text/html")
+        soup = BeautifulSoup(response.text, "lxml")
         images: list[str] = []
-        for c in soup.select("div#_imageList > img"):
-            images.append(c["data-url"])
+        for element in soup.select("div#_imageList > img"):
+            image_url = element.get("data-url") or element.get("src")
+            if isinstance(image_url, str) and image_url:
+                images.append(image_url)
         return images
 
     @property
@@ -209,6 +216,19 @@ class WebtoonsSource(CommonSource):
                     timeout=self.request_timeout,
                 )
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as error:
+                # Webtoon intermittently rejects or stalls the requests TLS
+                # fingerprint while accepting a browser-like HTTP/2 request.
+                # Try curl immediately so one failed transport does not cost
+                # the full retry budget. If curl also fails, retain the normal
+                # retry/backoff behavior and original error semantics.
+                curl_response = self._get_with_curl(url)
+                if curl_response is not None:
+                    if (curl_response.status_code == 429 or 500 <= curl_response.status_code <= 599) and (
+                        attempt + 1 < self.max_request_attempts
+                    ):
+                        time.sleep(self.retry_backoff_seconds * (2**attempt))
+                        continue
+                    return self._validate_response(curl_response, url, expected_content_type)
                 if attempt + 1 < self.max_request_attempts:
                     time.sleep(self.retry_backoff_seconds * (2**attempt))
                     continue
@@ -217,31 +237,85 @@ class WebtoonsSource(CommonSource):
                 raise self._response_error(url, None, f"request failed: {error}") from error
 
             status_code = response.status_code
+            if status_code == 403:
+                # A Webtoon edge can return 403 to requests while allowing the
+                # browser-like curl transport through. Keep the normal 403
+                # error if the fallback does not produce a valid response.
+                curl_response = self._get_with_curl(url)
+                if curl_response is not None and curl_response.status_code != 403:
+                    return self._validate_response(curl_response, url, expected_content_type)
             if (status_code == 429 or 500 <= status_code <= 599) and (
                 attempt + 1 < self.max_request_attempts
             ):
                 time.sleep(self.retry_backoff_seconds * (2**attempt))
                 continue
 
-            try:
-                response.raise_for_status()
-            except requests.exceptions.HTTPError as error:
-                raise self._response_error(
-                    url,
-                    status_code,
-                    f"HTTP request failed: {error}",
-                ) from error
-
-            content_type = response.headers.get("Content-Type", "")
-            if expected_content_type not in content_type.lower():
-                raise self._response_error(
-                    url,
-                    status_code,
-                    f"unexpected Content-Type {content_type!r}; expected {expected_content_type}",
-                )
-            return response
+            return self._validate_response(response, url, expected_content_type)
 
         raise AssertionError("Webtoons request retry loop ended unexpectedly")
+
+    def _validate_response(
+        self, response: requests.Response, url: str, expected_content_type: str,
+    ) -> requests.Response:
+        try:
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as error:
+            raise self._response_error(
+                url,
+                response.status_code,
+                f"HTTP request failed: {error}",
+            ) from error
+
+        content_type = response.headers.get("Content-Type", "")
+        if expected_content_type not in content_type.lower():
+            raise self._response_error(
+                url,
+                response.status_code,
+                f"unexpected Content-Type {content_type!r}; expected {expected_content_type}",
+            )
+        return response
+
+    def _get_with_curl(self, url: str) -> requests.Response | None:
+        """Fetch a Webtoon page with curl when Python TLS transport stalls.
+
+        Webtoon currently serves these pages reliably to curl's HTTP/2 client
+        with a browser User-Agent and Referer. Returning a normal
+        ``requests.Response`` keeps parsing and error handling unchanged.
+        ``None`` means curl itself was unavailable or failed to establish a
+        response, so callers can continue their regular retry path.
+        """
+        command = [
+            "curl", "-sS", "-L", "--http2", "--compressed",
+            "--max-time", str(self.request_timeout),
+            "-A", USER_AGENT, "-e", self.headers["Referer"],
+            "-w", "\n__MANDOWN_HTTP_META__%{http_code}\t%{content_type}",
+            url,
+        ]
+        try:
+            completed = subprocess.run(
+                command, check=False, capture_output=True, text=True,
+                timeout=self.request_timeout + 5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if completed.returncode != 0:
+            return None
+        marker = "\n__MANDOWN_HTTP_META__"
+        body, separator, metadata = completed.stdout.rpartition(marker)
+        if not separator:
+            return None
+        status_text, _, content_type = metadata.partition("\t")
+        try:
+            status_code = int(status_text)
+        except ValueError:
+            return None
+        response = requests.Response()
+        response.url = url
+        response.status_code = status_code
+        response.encoding = "utf-8"
+        response.headers["Content-Type"] = content_type.strip()
+        response._content = body.encode("utf-8")  # pylint: disable=protected-access
+        return response
 
     def _required_attribute(
         self,
