@@ -4,6 +4,7 @@ Source file for webtoons.com
 # pylint: disable=invalid-name
 
 import re
+import os
 import subprocess
 import time
 from typing import Any
@@ -209,6 +210,15 @@ class WebtoonsSource(CommonSource):
     def _request(self, url: str, *, expected_content_type: str) -> requests.Response:
         headers = {**self.headers, "User-Agent": USER_AGENT}
         for attempt in range(self.max_request_attempts):
+            if os.environ.get("MANDOWN_WEBTOONS_CURL_FIRST") == "1":
+                curl_response = self._get_with_curl(url)
+                if curl_response is not None:
+                    if (curl_response.status_code == 429 or 500 <= curl_response.status_code <= 599) and (
+                        attempt + 1 < self.max_request_attempts
+                    ):
+                        time.sleep(self.retry_backoff_seconds * (2**attempt))
+                        continue
+                    return self._validate_response(curl_response, url, expected_content_type)
             try:
                 response = requests.get(
                     url,
