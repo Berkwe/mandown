@@ -237,3 +237,23 @@ def test_discover_third_party_excludes_anilist_catalogs_and_merges_via_openai(
 
     # Ensure secret key is never written to logs
     assert "sk-must-be-redacted-999" not in log_path.read_text(encoding="utf-8")
+
+
+def test_venice_preset_reads_env_and_redacts_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VENICE_API_KEY", "venice-secret-123")
+    monkeypatch.delenv("MANDOWN_VENICE_MODEL", raising=False)
+    monkeypatch.delenv("VENICE_MODEL", raising=False)
+
+    cfg = OpenAICompatConfig.for_venice()
+    assert cfg.completions_url == "https://api.venice.ai/api/v1/chat/completions"
+    assert cfg.api_key == "venice-secret-123"
+    assert cfg.model == llm_matcher.DEFAULT_VENICE_MODEL
+    assert "venice-secret-123" in llm_matcher.openai_api_keys(cfg)
+
+    from mandown.source_search import _resolve_matcher
+
+    matcher_name, resolved_cfg = _resolve_matcher("venice", None)
+    assert matcher_name == "openai"
+    assert resolved_cfg is not None
+    assert resolved_cfg.completions_url == "https://api.venice.ai/api/v1/chat/completions"
+    assert resolved_cfg.api_key == "venice-secret-123"

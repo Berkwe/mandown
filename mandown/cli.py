@@ -316,7 +316,7 @@ def sources_command(
     matcher: str | None = typer.Option(
         None,
         "--matcher",
-        help="AI matcher backend: 'jev' (default) or 'openai' (any OpenAI-compatible provider).",
+        help="AI matcher backend: 'jev' (default), 'venice' (VENICE_API_KEY), or 'openai'.",
     ),
     openai_base_url: str | None = typer.Option(
         None, "--openai-base-url", help="Base URL for OpenAI-compatible API (e.g. Groq/OpenRouter/Ollama)."
@@ -336,12 +336,18 @@ def sources_command(
         }
         if isinstance(providers, str) and providers.strip():
             kwargs["enabled_providers"] = providers
-        if isinstance(matcher, str) and matcher.strip():
-            kwargs["matcher"] = matcher.strip().lower()
+        matcher_norm = matcher.strip().lower() if isinstance(matcher, str) and matcher.strip() else None
+        if matcher_norm:
+            kwargs["matcher"] = matcher_norm
         if any(isinstance(v, str) and v.strip() for v in (openai_base_url, openai_model, openai_api_key)):
             from .llm_matcher import OpenAICompatConfig
 
-            kwargs["openai_config"] = OpenAICompatConfig.from_env(
+            factory = (
+                OpenAICompatConfig.for_venice
+                if matcher_norm == "venice"
+                else OpenAICompatConfig.from_env
+            )
+            kwargs["openai_config"] = factory(
                 base_url=openai_base_url if isinstance(openai_base_url, str) else None,
                 model=openai_model if isinstance(openai_model, str) else None,
                 api_key=openai_api_key if isinstance(openai_api_key, str) else None,
@@ -370,7 +376,7 @@ def discover_command(
     matcher: str | None = typer.Option(
         None,
         "--matcher",
-        help="AI matcher backend: 'jev' or 'openai' (defaults to MANDOWN_AI_PROVIDER or 'jev').",
+        help="AI matcher backend: 'jev', 'venice' (VENICE_API_KEY), or 'openai'.",
     ),
     openai_base_url: str | None = typer.Option(
         None, "--openai-base-url", help="Base URL for OpenAI-compatible API."
@@ -396,8 +402,14 @@ def discover_command(
     from .source_search import discover_third_party_sources
 
     query_or_id: str | int = int(title) if title.strip().isdigit() else title
+    matcher_norm = matcher.strip().lower() if isinstance(matcher, str) and matcher.strip() else None
+    factory = (
+        OpenAICompatConfig.for_venice
+        if matcher_norm == "venice"
+        else OpenAICompatConfig.from_env
+    )
     cfg = (
-        OpenAICompatConfig.from_env(
+        factory(
             base_url=openai_base_url if isinstance(openai_base_url, str) else None,
             model=openai_model if isinstance(openai_model, str) else None,
             api_key=openai_api_key if isinstance(openai_api_key, str) else None,
@@ -410,7 +422,7 @@ def discover_command(
             discover_third_party_sources(
                 query_or_id,
                 providers=providers,
-                matcher=matcher.strip().lower() if isinstance(matcher, str) and matcher.strip() else None,
+                matcher=matcher_norm,
                 openai_config=cfg,
                 threshold=threshold,
                 candidate_limit=candidate_limit,

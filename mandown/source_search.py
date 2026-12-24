@@ -137,8 +137,12 @@ def _resolve_matcher(
     openai_config: OpenAICompatConfig | None,
 ) -> tuple[Literal["jev", "openai"], OpenAICompatConfig | None]:
     raw = (matcher or os.environ.get("MANDOWN_AI_PROVIDER") or "jev").strip().lower()
-    if raw not in {"jev", "openai"}:
-        raise ValueError(f"Unsupported matcher {matcher!r}; expected 'jev' or 'openai'.")
+    if raw not in {"jev", "openai", "venice"}:
+        raise ValueError(
+            f"Unsupported matcher {matcher!r}; expected 'jev', 'openai', or 'venice'."
+        )
+    if raw == "venice":
+        return "openai", openai_config or OpenAICompatConfig.for_venice()
     if raw == "openai":
         return "openai", openai_config or OpenAICompatConfig.from_env()
     return "jev", None
@@ -150,7 +154,7 @@ async def search_sources(
     threshold: float = jev.DEFAULT_THRESHOLD,
     candidate_limit: int = 3,
     enabled_providers: Sequence[str] | str | None = None,
-    matcher: Literal["jev", "openai"] | None = None,
+    matcher: Literal["jev", "openai", "venice"] | None = None,
     openai_config: OpenAICompatConfig | None = None,
 ) -> SourceSearchResponse:
     """Resolve missing catalogs after selection; threshold uses percentages (0..100).
@@ -220,7 +224,7 @@ async def discover_third_party_sources(
     query_or_id: str | int,
     *,
     providers: Sequence[str] | str = "third_party",
-    matcher: Literal["jev", "openai"] | None = None,
+    matcher: Literal["jev", "openai", "venice"] | None = None,
     openai_config: OpenAICompatConfig | None = None,
     threshold: float = jev.DEFAULT_THRESHOLD,
     candidate_limit: int = 3,

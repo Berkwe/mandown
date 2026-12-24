@@ -198,6 +198,11 @@ mandown sources 105398 --threshold 54 --candidate-limit 3 --json
 You can also use any **OpenAI-compatible 3rd-party LLM provider** (OpenAI, OpenRouter, Groq, DeepSeek, Ollama, LM Studio, etc.) alongside JEV to fetch all AniList aliases for a webtoon, search **only 3rd-party sources** in parallel (never text-searching AniList-native sites like WEBTOON/Naver/Tapas/Delitoon), and merge matching titles with persistent SQLite caching:
 
 ```bash
+# Venice AI (just set VENICE_API_KEY):
+export VENICE_API_KEY="your-venice-api-key"
+mandown discover "Solo Leveling" --matcher venice
+
+# Or any OpenAI-compatible provider (Groq, OpenRouter, DeepSeek, Ollama, etc.):
 export MANDOWN_AI_PROVIDER=openai
 export MANDOWN_OPENAI_BASE_URL="https://api.groq.com/openai/v1"
 export MANDOWN_OPENAI_API_KEY="your-api-key"
