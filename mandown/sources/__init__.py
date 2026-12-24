@@ -1,62 +1,87 @@
 # pylint: disable=invalid-name
 
 """
-This module contains all the source modules.
+This module contains all the source modules with lazy domain-based loading.
 
-The source modules are dynamically imported and added to the __class_list
-variable. This variable is used by the get_class_for() function to return
-the correct source class for a given URL.
+`get_class_for(url)` imports only the matching source module instead of eagerly
+loading all 16 source modules and their parser dependencies at startup.
 """
 
-import sys
-import types
+from __future__ import annotations
 
-from . import (
-    source_batoto,
-    source_kuaikanmanhua,
-    source_mangadex,
-    source_manganato,
-    source_manhwaz,
-    source_naver,
-    source_naver_series,
-    source_readcomiconline,
-    source_thecomicseries,
-    source_webtoons,
-)
+import importlib
+from urllib.parse import urlparse
+
 from .common_source import CommonSource
 
+# (module_basename, tuple of host suffixes that route directly to that module)
+_SOURCE_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("source_batoto", ("bato.to", "battwo.com", "dto.to", "mto.to", "wto.to")),
+    ("source_delitoon_de", ("delitoon.de",)),
+    ("source_delitoon_fr", ("delitoon.com",)),
+    ("source_kuaikanmanhua", ("kuaikanmanhua.com",)),
+    ("source_mangadex", ("mangadex.org",)),
+    ("source_manganato", ("manganato.com", "chapmanganato.com", "chapmanganato.to", "readmanganato.com")),
+    ("source_mangaokutr", ("mangaokutr.com.tr",)),
+    ("source_mangawow", ("mangawow.org",)),
+    ("source_manhwaz", ("manhwaz.com",)),
+    ("source_merlinscans", ("merlinscans.org",)),
+    ("source_naver", ("comic.naver.com", "m.comic.naver.com")),
+    ("source_naver_series", ("series.naver.com", "m.series.naver.com")),
+    ("source_readcomiconline", ("readcomiconline.li",)),
+    ("source_tapas", ("tapas.io",)),
+    ("source_thecomicseries", ("thecomicseries.com", "comicfury.com")),
+    ("source_tortuga", ("tortugaceviri.com",)),
+    ("source_trmanga", ("trmanga.com",)),
+    ("source_uzaymanga", ("uzaymanga.com",)),
+    ("source_webtoons", ("webtoons.com",)),
+)
+
+_LOADED_CLASSES: dict[str, type[CommonSource]] = {}
 __class_list: list[type[CommonSource]] = []
 
 
-def _get_all_source_modules() -> list[str]:
-    """
-    Return a list of all source modules.
-    """
-    out = list[str]()
-    for _, val in globals().items():
-        if isinstance(val, types.ModuleType) and val.__name__.startswith("mandown.sources.source_"):
-            out.append(val.__name__)
-    return out
-
-
-for i in _get_all_source_modules():
-    __class_list.append(sys.modules[i].get_class())
+def _load_source_class(module_name: str) -> type[CommonSource]:
+    cls = _LOADED_CLASSES.get(module_name)
+    if cls is None:
+        mod = importlib.import_module(f".{module_name}", __name__)
+        cls = mod.get_class()
+        _LOADED_CLASSES[module_name] = cls
+        if cls not in __class_list:
+            __class_list.append(cls)
+    return cls
 
 
 def get_class_for(url: str) -> type[CommonSource]:
     """
-    Return a source that matches the URL.
+    Return a source that matches the URL, lazily importing only the matching adapter.
 
     :raises ValueError: If no source matches the URL.
     """
-    for c in __class_list:
-        if c.check_url(url):
-            return c
+    host = (urlparse(url).hostname or "").casefold()
+    if host:
+        for mod_name, domains in _SOURCE_SPECS:
+            if any(host == d or host.endswith(f".{d}") for d in domains):
+                cls = _load_source_class(mod_name)
+                if cls.check_url(url):
+                    return cls
+
+    # Fallback: check any already-loaded classes, then remaining modules for non-standard patterns.
+    for cls in __class_list:
+        if cls.check_url(url):
+            return cls
+    for mod_name, _ in _SOURCE_SPECS:
+        if mod_name not in _LOADED_CLASSES:
+            cls = _load_source_class(mod_name)
+            if cls.check_url(url):
+                return cls
     raise ValueError("No sources found matched the URL query.")
 
 
 def get_all_classes() -> list[type[CommonSource]]:
     """
-    Return all imported source module classes. Best used for manual poking.
+    Return all source module classes, loading any not yet imported.
     """
-    return __class_list
+    for mod_name, _ in _SOURCE_SPECS:
+        _load_source_class(mod_name)
+    return list(__class_list)

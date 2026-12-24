@@ -6,7 +6,10 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+import httpx
 import requests
+
+_ORIG_REQUESTS_SESSION = requests.Session
 
 from ..errors import (
     AniListGraphQLResponseError,
@@ -16,7 +19,7 @@ from ..errors import (
     AniListResponseError,
     AniListTimeoutError,
 )
-from ..request_utils import USER_AGENT
+from ..request_utils import USER_AGENT, create_async_http_client
 from ..sources import get_class_for
 from .fields import AniListField, AniListFieldSet
 from .models import (
@@ -61,12 +64,18 @@ _PROVIDER_DOMAINS = {
     "webtoons": ("webtoons.com",),
     "naver": ("comic.naver.com",),
     "naver_series": ("series.naver.com",),
+    "tapas": ("tapas.io",),
+    "delitoon_de": ("delitoon.de",),
+    "delitoon_fr": ("delitoon.com",),
 }
 _PROVIDER_CLASSES = {
     "mangadex": "MangaDexSource",
     "webtoons": "WebtoonsSource",
     "naver": "NaverWebtoonSource",
     "naver_series": "NaverSeriesSource",
+    "tapas": "TapasSource",
+    "delitoon_de": "DelitoonDESource",
+    "delitoon_fr": "DelitoonFRSource",
 }
 _LINK_TYPE_ORDER = {"STREAMING": 0, "INFO": 1}
 
@@ -88,7 +97,13 @@ class AniListClient:
     ) -> None:
         self.endpoint = endpoint
         self.timeout = timeout
-        self._session = session or requests.Session()
+        use_httpx = session is None and requests.Session is _ORIG_REQUESTS_SESSION
+        self._session = None if use_httpx else (session or requests.Session())
+        self._async_client: httpx.AsyncClient | None = (
+            create_async_http_client(timeout=timeout, max_connections=16)
+            if use_httpx
+            else None
+        )
         self._owns_session = session is None
         self._session_lock = threading.Lock()
         self._closed = False
@@ -105,7 +120,9 @@ class AniListClient:
         if self._closed:
             return
         self._closed = True
-        if self._owns_session:
+        if self._async_client is not None:
+            await self._async_client.aclose()
+        elif self._owns_session and self._session is not None:
             await asyncio.to_thread(self._session.close)
 
     async def search_manga(
@@ -203,13 +220,25 @@ class AniListClient:
     async def _post(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         if self._closed:
             raise RuntimeError("AniListClient is closed.")
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": f"Mandown AniList Client ({USER_AGENT})",
+        }
         try:
-            response = await asyncio.to_thread(self._post_sync, query, variables)
-        except requests.Timeout as error:
+            if self._async_client is not None:
+                response: Any = await self._async_client.post(
+                    self.endpoint,
+                    json={"query": query, "variables": variables},
+                    headers=headers,
+                )
+            else:
+                response = await asyncio.to_thread(self._post_sync, query, variables)
+        except (httpx.TimeoutException, requests.Timeout) as error:
             raise AniListTimeoutError(f"AniList request timed out: {error}") from error
-        except requests.ConnectionError as error:
+        except (httpx.ConnectError, requests.ConnectionError) as error:
             raise AniListNetworkError(f"AniList network error: {error}") from error
-        except requests.RequestException as error:
+        except (httpx.HTTPError, requests.RequestException) as error:
             raise AniListNetworkError(f"AniList request failed: {error}") from error
 
         if response.status_code == 429:
