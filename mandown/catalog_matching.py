@@ -101,6 +101,14 @@ TURKISH_PROVIDERS: tuple[str, ...] = (
     "trmanga",
 )
 
+# Official platforms that already appear in AniList externalLinks; never text-searched in 3rd-party mode.
+ANILIST_CATALOG_PROVIDERS: frozenset[str] = frozenset(
+    {"webtoons", "naver", "naver_series", "tapas", "delitoon_de", "delitoon_fr"}
+)
+
+# 3rd-party scanlation/aggregator providers searched using AniList title aliases.
+THIRD_PARTY_PROVIDERS: tuple[str, ...] = ("mangadex", *TURKISH_PROVIDERS)
+
 PROVIDERS: dict[str, Callable[[str], list[SourceSearchResult]]] = {
     "mangadex": _search_mangadex,
     "naver": _search_naver,
@@ -130,13 +138,17 @@ def resolve_provider_names(spec: Sequence[str] | str) -> list[str]:
     for token in tokens:
         if token in {"tr", "all_tr", "turkish"}:
             names = list(TURKISH_PROVIDERS)
+        elif token in {"third_party", "3p", "third-party"}:
+            names = list(THIRD_PARTY_PROVIDERS)
         elif token == "all":
             names = ["mangadex", "tapas", "delitoon_de", "delitoon_fr", *TURKISH_PROVIDERS]
         elif token in PROVIDERS:
             names = [token]
         else:
             valid = ", ".join(sorted(PROVIDERS))
-            raise ValueError(f"Unknown search provider {token!r}. Valid providers: {valid}, tr, all")
+            raise ValueError(
+                f"Unknown search provider {token!r}. Valid providers: {valid}, tr, third_party, all"
+            )
         for name in names:
             if name not in resolved:
                 resolved.append(name)

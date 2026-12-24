@@ -195,6 +195,19 @@ mandown sources 105398
 mandown sources 105398 --threshold 54 --candidate-limit 3 --json
 ```
 
+You can also use any **OpenAI-compatible 3rd-party LLM provider** (OpenAI, OpenRouter, Groq, DeepSeek, Ollama, LM Studio, etc.) alongside JEV to fetch all AniList aliases for a webtoon, search **only 3rd-party sources** in parallel (never text-searching AniList-native sites like WEBTOON/Naver/Tapas/Delitoon), and merge matching titles with persistent SQLite caching:
+
+```bash
+export MANDOWN_AI_PROVIDER=openai
+export MANDOWN_OPENAI_BASE_URL="https://api.groq.com/openai/v1"
+export MANDOWN_OPENAI_API_KEY="your-api-key"
+export MANDOWN_OPENAI_MODEL="llama-3.3-70b-versatile"
+
+mandown discover "Solo Leveling"
+# or pass flags directly:
+mandown discover "Solo Leveling" --matcher openai --openai-base-url http://localhost:11434/v1 --openai-model qwen2.5:14b
+```
+
 The second command trusts AniList external links and searches MangaDex only when
 its link is missing. Naver/WEBTOON are external-link-only by default, and
 additional providers (`tapas`, `delitoon_de`, `delitoon_fr`, `tr` / individual
