@@ -1,3 +1,6 @@
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+
 from . import sources
 from .base import BaseChapter, BaseMetadata
 from .sources.base_source import BaseSource
@@ -15,18 +18,23 @@ class BaseComic:
         self,
         metadata: BaseMetadata,
         chapters: list[BaseChapter],
+        *,
+        source: BaseSource | None = None,
     ):
         self.metadata = metadata
         self.chapters = chapters
         BaseChapter.sync_slug_order(self.chapters)
 
-        try:
-            self.source = sources.get_class_for(self.metadata.url)(self.metadata.url)
-        except ValueError as err:
-            if self.metadata.url == "":  # sentinel value
-                self.source = BaseSource("")
-            else:
-                raise ValueError from err
+        if source is not None:
+            self.source = source
+        else:
+            try:
+                self.source = sources.get_class_for(self.metadata.url)(self.metadata.url)
+            except ValueError as err:
+                if self.metadata.url == "":  # sentinel value
+                    self.source = BaseSource("")
+                else:
+                    raise ValueError from err
 
     def asdict(self) -> dict:
         """
@@ -47,6 +55,23 @@ class BaseComic:
         :return: A list of image URLs
         """
         return self.source.fetch_chapter_image_list(chapter)
+
+    def get_chapters_image_urls(
+        self,
+        chapters: Sequence[BaseChapter],
+        *,
+        max_workers: int = 8,
+    ) -> list[list[str]]:
+        """
+        Fetch image URL lists for multiple chapters concurrently while preserving order.
+        """
+        if not chapters:
+            return []
+        if len(chapters) == 1 or max_workers <= 1:
+            return [self.get_chapter_image_urls(chap) for chap in chapters]
+        workers = min(len(chapters), max_workers)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(self.get_chapter_image_urls, chapters))
 
     def set_chapter_range(
         self,

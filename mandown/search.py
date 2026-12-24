@@ -5,13 +5,15 @@ the historical dictionary/list result shape for synchronous callers, while
 ``search_all`` preserves the old async-generator shape with one AniList batch.
 """
 
-import asyncio
 import warnings
 from collections.abc import AsyncIterator
+from typing import TYPE_CHECKING
 
-from .anilist import AniListClient, AniListManga, AniListMangaSummary
 from .search_common import SearchItem, SearchResults
 from .sources.base_source import SourceSearchResult
+
+if TYPE_CHECKING:
+    from .anilist import AniListClient, AniListManga, AniListMangaSummary
 
 SearchBatch = tuple[str, list[SearchItem]]
 _RESULT_KEYS = ("naver", "webtoons", "mangadex", "anilist")
@@ -34,6 +36,8 @@ def search(title: str, source: str | None = None) -> SearchResults:
             f"Search source {source!r} is no longer active. "
             "Use AniList search and resolve one of its supported external links."
         )
+    import asyncio
+
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -77,15 +81,19 @@ async def search_all(
 
 
 async def _search_items(query: str) -> list[SearchItem]:
+    from .anilist import AniListClient
+
     async with AniListClient() as client:
         response = await client.search_manga(query, include_external_links=True)
         return [_to_search_item(client, item) for item in response.items]
 
 
 def _to_search_item(
-    client: AniListClient,
-    manga: AniListMangaSummary | AniListManga,
+    client: "AniListClient",
+    manga: "AniListMangaSummary | AniListManga",
 ) -> SearchItem:
+    from .anilist.models import AniListManga
+
     external_links = manga.external_links if isinstance(manga, AniListManga) else ()
     supported = client.extract_supported_sources(external_links)
     result_url = (

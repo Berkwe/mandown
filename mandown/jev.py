@@ -16,7 +16,10 @@ import requests
 
 from . import sources
 from .jev_cache import JevCache, comparison_lock, default_cache
+from .request_utils import get_http_client
 from .sources.base_source import SourceSearchResult
+
+_ORIG_REQUESTS_POST = requests.post
 
 # AniList-anchored run 20260928_133031_887036, recommended.threshold (not runtime 45).
 # Prompt SHA256: a66c3474bc2e319537e2e2deef88dc93ce403be24ab915d4f05bc0312825404b
@@ -176,11 +179,12 @@ def _call_jev_uncached(
     sleep: Callable[[float], None] = time.sleep,
     max_retries: int = 3,
     key_state: dict[str, int] | None = None,
+    prebuilt_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     api_keys = [api_key] if isinstance(api_key, str) else [key for key in api_key if key]
     if not api_keys:
         raise ValueError("At least one Jev API key is required")
-    state = build_state(left, right)
+    state = prebuilt_state if prebuilt_state is not None else build_state(left, right)
     payload = {
         "model": JEV_MODEL,
         "state": state,
@@ -201,20 +205,30 @@ def _call_jev_uncached(
     started = time.perf_counter()
     attempts = 0
     key_index = min((key_state or {}).get("index", 0), len(api_keys) - 1)
-    response: requests.Response | None = None
+    response: Any = None
+    use_pooled_http2 = session is requests and requests.post is _ORIG_REQUESTS_POST
     try:
         while True:
             attempts += 1
-            response = session.post(
-                JEV_URL,
-                headers={
-                    "Authorization": f"Bearer {api_keys[key_index]}",
-                    "Content-Type": "application/json",
-                    "Idempotency-Key": idempotency_key,
-                },
-                json=payload,
-                timeout=60,
-            )
+            post_headers = {
+                "Authorization": f"Bearer {api_keys[key_index]}",
+                "Content-Type": "application/json",
+                "Idempotency-Key": idempotency_key,
+            }
+            if use_pooled_http2:
+                response = get_http_client().post(
+                    JEV_URL,
+                    headers=post_headers,
+                    content=fingerprint,
+                    timeout=60.0,
+                )
+            else:
+                response = session.post(
+                    JEV_URL,
+                    headers=post_headers,
+                    json=payload,
+                    timeout=60,
+                )
             if response.status_code == 402 and key_index + 1 < len(api_keys):
                 key_index += 1
                 if key_state is not None:
@@ -357,6 +371,7 @@ def call_jev(
             sleep=sleep,
             max_retries=max_retries,
             key_state=key_state,
+            prebuilt_state=state,
         )
         result.update(cache_hit=False, cache_key=key)
         if store is not None:

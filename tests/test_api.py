@@ -148,3 +148,59 @@ def test_chapter_number_range_does_not_use_list_index() -> None:
 
     comic.set_chapter_range(start=29, end=30, by_chapter_number=True)
     assert [chapter.chapter_number for chapter in comic.chapters] == ["29", "30"]
+
+
+def test_download_images_as_panels_in_memory_carries_remainder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_src = tmp_path / "src1.jpg"
+    second_src = tmp_path / "src2.jpg"
+    Image.new("RGB", (800, 700), "red").save(first_src)
+    Image.new("RGB", (800, 700), "blue").save(second_src)
+    payloads = {
+        "https://example.com/1.jpg": first_src.read_bytes(),
+        "https://example.com/2.jpg": second_src.read_bytes(),
+    }
+
+    def fake_get(url: str, headers: dict[str, str] | None, timeout: int) -> SimpleNamespace:
+        return SimpleNamespace(status_code=200, content=payloads[url])
+
+    monkeypatch.setattr(io.RealRequests, "get", fake_get)
+
+    dest = tmp_path / "panels"
+    progress_ticks = list(
+        io.download_images_as_panels(
+            list(payloads.keys()),
+            dest,
+            threads=4,
+            panel_size=(1200, 800),
+            image_format="jpg",
+        )
+    )
+    assert len(progress_ticks) == 2
+
+    panels = sorted(dest.iterdir())
+    assert [p.name for p in panels] == ["00001.jpg", "00002.jpg"]
+    with Image.open(panels[0]) as img:
+        assert img.size == (800, 1200)
+        assert img.getpixel((10, 10))[0] > 240
+        assert img.getpixel((10, 1190))[2] > 240
+
+
+def test_get_chapters_image_urls_preserves_order() -> None:
+    comic = BaseComic(
+        BaseMetadata("Test Comic", [], "", [], "", ""),
+        [
+            BaseChapter("Ch 1", "https://example.com/1"),
+            BaseChapter("Ch 2", "https://example.com/2"),
+            BaseChapter("Ch 3", "https://example.com/3"),
+        ],
+    )
+    comic.source.fetch_chapter_image_list = lambda ch: [f"{ch.url}/p1.jpg"]  # type: ignore[method-assign]
+
+    results = comic.get_chapters_image_urls(comic.chapters, max_workers=3)
+    assert results == [
+        ["https://example.com/1/p1.jpg"],
+        ["https://example.com/2/p1.jpg"],
+        ["https://example.com/3/p1.jpg"],
+    ]
