@@ -3,38 +3,64 @@
 import asyncio
 import json
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
-import comicon
 import typer
 
-from . import (
-    DEFAULT_PER_PAGE,
-    MANDOWN_PER_PAGE_LIMIT,
-    MD_METADATA_FILE,
-    AniListClient,
-    AniListManga,
-    BaseChapter,
-    BaseComic,
-    BaseMetadata,
-    ConvertFormats,
-    ProcessConfig,
-    ProcessOps,
-    ProcessOptionMismatchError,
-    SupportedProfiles,
-    __version_str__,
-    all_profiles,
-    api,
-    search_sources,
-    sources,
-)
+from . import __version_str__
+from .convert_utils import ConvertFormats
 from .errors import AniListError, ImageDownloadError
-from .jev import DEFAULT_THRESHOLD, jev_api_keys
+from .processor import ProcessConfig, ProcessOps, ProcessOptionMismatchError
+from .processor.profiles import SupportedProfiles, all_profiles
+
+# Lightweight constants duplicated/read without eagerly importing httpx/requests/comicon/sources.
+DEFAULT_PER_PAGE = 10
+MANDOWN_PER_PAGE_LIMIT = 25
+MD_METADATA_FILE = "md-metadata.json"
+DEFAULT_THRESHOLD = 54.0
+
+# Lazy-bound callables (tests may monkeypatch `cli.AniListClient` or `cli.search_sources`).
+AniListClient: Any = None
+search_sources: Any = None
+
+
+def _get_api():
+    from . import api as _api
+
+    return _api
+
+
+def _get_sources():
+    from . import sources as _sources
+
+    return _sources
+
+
+def _get_anilist_client_cls():
+    global AniListClient
+    if AniListClient is None:
+        from .anilist import AniListClient as _Client
+
+        AniListClient = _Client
+    return AniListClient
+
+
+def _get_search_sources_fn():
+    global search_sources
+    if search_sources is None:
+        from .source_search import search_sources as _fn
+
+        search_sources = _fn
+    return search_sources
 
 app = typer.Typer()
 
 
 def cli_init_metadata_interactive() -> None:
+    from .base import BaseChapter, BaseMetadata
+    from .comic import BaseComic
+
+    api = _get_api()
     path: Path = typer.prompt("Folder path", default=Path.cwd(), type=Path).expanduser().resolve()
 
     try:
@@ -141,11 +167,11 @@ def cli_init_metadata_interactive() -> None:
     api.init_parse_comic(path, BaseComic(metadata, chapters), metadata.cover_art != "EXISTS")
 
 
-def cli_query(url: str) -> BaseComic:
+def cli_query(url: str):
     typer.echo(f"Searching sources for {url}")
 
     try:
-        comic = api.query(url)
+        comic = _get_api().query(url)
     except ValueError as err:
         typer.secho("Could not match URL with available sources.", fg=typer.colors.RED)
         raise typer.Exit(1) from err
@@ -173,8 +199,34 @@ def search_command(
         "--external-links",
         help="Include AniList external links and resolver-ready Mandown sources.",
     ),
+    provider: str = typer.Option(
+        "anilist",
+        "--provider",
+        "-p",
+        help=(
+            "Search backend (default: anilist). Optional catalog providers: "
+            "mangadex, tapas, delitoon_de, delitoon_fr, tortuga, mangawow, merlinscans, mangaokutr, uzaymanga, trmanga, tr, all."
+        ),
+    ),
 ) -> None:
-    """Search AniList for manga metadata."""
+    """Search AniList (default) or explicitly enabled catalog providers for manga."""
+
+    provider_norm = provider.strip().lower() if isinstance(provider, str) else "anilist"
+    if provider_norm != "anilist":
+        from . import catalog_matching
+
+        try:
+            grouped = catalog_matching.search_providers(query, provider_norm)
+        except Exception as error:
+            typer.secho(f"Provider search failed: {error}", fg=typer.colors.RED)
+            raise typer.Exit(1) from error
+
+        for name, items in grouped.items():
+            typer.echo(f"=== {name} ({len(items)}) ===")
+            for item in items[:limit]:
+                typer.echo(f"  {item.title}")
+                typer.echo(f"    {item.url}")
+        return
 
     if not 1 <= limit <= MANDOWN_PER_PAGE_LIMIT:
         raise typer.BadParameter(
@@ -186,7 +238,10 @@ def search_command(
         raise typer.BadParameter("--page must be greater than or equal to 1.", param_hint="--page")
 
     async def run_search() -> None:
-        async with AniListClient() as client:
+        from .anilist.models import AniListManga
+
+        client_cls = _get_anilist_client_cls()
+        async with client_cls() as client:
             response = await client.search_manga(
                 query,
                 page=page,
@@ -253,13 +308,24 @@ def sources_command(
     json_output: bool = typer.Option(
         False, "--json", help="Print merged sources and diagnostics as JSON."
     ),
+    providers: str | None = typer.Option(
+        None,
+        "--providers",
+        help="Optional extra search providers to enable (e.g. 'tr', 'mangaokutr,trmanga', 'all').",
+    ),
 ) -> None:
     """Resolve source links for a selected AniList manga without fetching chapters."""
     try:
-        result = asyncio.run(
-            search_sources(anilist_id, threshold=threshold, candidate_limit=candidate_limit)
-        )
+        kwargs: dict[str, object] = {
+            "threshold": threshold,
+            "candidate_limit": candidate_limit,
+        }
+        if isinstance(providers, str) and providers.strip():
+            kwargs["enabled_providers"] = providers
+        result = asyncio.run(_get_search_sources_fn()(anilist_id, **kwargs))
     except (AniListError, ValueError) as error:
+        from .jev import jev_api_keys
+
         message = str(error)
         for key in jev_api_keys():
             message = message.replace(key, "[REDACTED]")
@@ -290,6 +356,9 @@ def cli_convert(
     remove_after: bool = False,
     split_by_chapters: bool = False,
 ) -> None:
+    import comicon
+
+    api = _get_api()
     comic = api.load(comic_path)
     iterator = api.convert_progress(
         comic_path, target_format, dest_folder, remove_after, split_by_chapters
@@ -362,6 +431,7 @@ def cli_process(comic_path: Path, options: list[ProcessOps], config: ProcessConf
     if ProcessOps.NO_POSTPROCESSING in options:
         return
 
+    api = _get_api()
     try:
         comic = api.load(comic_path)
     except FileNotFoundError as err:
@@ -552,6 +622,8 @@ def get(
 
     size_profile = cast(SupportedProfiles | None, size_profile)
 
+    api = _get_api()
+    sources = _get_sources()
     # get and save metadata
     comic = cli_query(url)
 
@@ -648,6 +720,7 @@ def init_metadata(
     if (path / MD_METADATA_FILE).is_file():
         return typer.echo("Metadata already found. Please remove it to create new metadata.")
 
+    api = _get_api()
     try:
         if source_url is not None:
             donor = api.query(source_url)
@@ -693,7 +766,7 @@ def callback(
         raise typer.Exit()
 
     if supported_sites:
-        for source in sources.get_all_classes():
+        for source in _get_sources().get_all_classes():
             typer.echo(f"{source.name}: {', '.join(source.domains)}")
         raise typer.Exit()
 

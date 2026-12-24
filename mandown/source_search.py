@@ -9,6 +9,7 @@ import math
 import os
 import threading
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -40,6 +41,33 @@ SOURCE_POLICIES: dict[str, ProviderPolicy] = {
     "naver": ProviderPolicy("external_only"),
     "webtoons": ProviderPolicy("external_only"),
 }
+
+OPTIONAL_SOURCE_POLICIES: dict[str, ProviderPolicy] = {
+    provider: ProviderPolicy(
+        "search_missing",
+        lambda query, p=provider: catalogs.PROVIDERS[p](query),
+    )
+    for provider in ("tapas", "delitoon_de", "delitoon_fr", *catalogs.TURKISH_PROVIDERS)
+}
+
+
+def _active_policies(enabled_providers: Sequence[str] | str | None) -> dict[str, ProviderPolicy]:
+    policies = dict(SOURCE_POLICIES)
+    spec = enabled_providers
+    if spec is None:
+        env_spec = os.environ.get("MANDOWN_SEARCH_PROVIDERS", "").strip()
+        if env_spec:
+            spec = env_spec
+    if spec:
+        for name in catalogs.resolve_provider_names(spec):
+            if name in OPTIONAL_SOURCE_POLICIES:
+                policies[name] = OPTIONAL_SOURCE_POLICIES[name]
+            elif name in SOURCE_POLICIES and SOURCE_POLICIES[name].mode == "external_only":
+                policies[name] = ProviderPolicy(
+                    "search_missing",
+                    lambda query, p=name: catalogs.PROVIDERS[p](query),
+                )
+    return policies
 
 
 @dataclass(slots=True)
@@ -108,6 +136,7 @@ async def search_sources(
     *,
     threshold: float = jev.DEFAULT_THRESHOLD,
     candidate_limit: int = 3,
+    enabled_providers: Sequence[str] | str | None = None,
 ) -> SourceSearchResponse:
     """Resolve missing catalogs after selection; threshold uses percentages (0..100).
 
@@ -146,9 +175,10 @@ async def search_sources(
         for links in direct.values()
         for link in links
     ]
+    policies = _active_policies(enabled_providers)
     resolution_started = time.perf_counter()
     response = await asyncio.to_thread(
-        _resolve, manga, direct, item, float(threshold), candidate_limit
+        _resolve, manga, direct, item, float(threshold), candidate_limit, policies
     )
     response.timings.update(
         {
@@ -178,23 +208,28 @@ def _save_runtime_log(response: SourceSearchResponse) -> None:
 
 def write_search_log(row: dict[str, Any]) -> None:
     path = Path(os.environ.get("MANDOWN_SEARCH_LOG", "search_logs/search.jsonl"))
+    keys = jev.jev_api_keys()
+    if keys:
+        def redact(value):
+            if isinstance(value, str):
+                for key in keys:
+                    if key in value:
+                        value = value.replace(key, "[REDACTED]")
+                return value
+            if isinstance(value, dict):
+                return {key: redact(val) for key, val in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [redact(val) for val in value]
+            return value
 
-    def redact(value):
-        if isinstance(value, str):
-            for key in jev.jev_api_keys():
-                value = value.replace(key, "[REDACTED]")
-        elif isinstance(value, dict):
-            return {key: redact(val) for key, val in value.items()}
-        elif isinstance(value, (list, tuple)):
-            return [redact(val) for val in value]
-        return value
+        row = redact(row)
 
-    row = redact(row)
+    payload = json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
     try:
         with _LOG_LOCK:
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+                handle.write(payload)
     except OSError as error:
         logger.warning("Search timing log write failed: %s", type(error).__name__)
 
@@ -543,13 +578,21 @@ class _ProviderResolver:
         return self.work
 
 
-def _resolve(manga, direct, item, threshold, candidate_limit) -> SourceSearchResponse:
+def _resolve(
+    manga,
+    direct,
+    item,
+    threshold,
+    candidate_limit,
+    policies: dict[str, ProviderPolicy] | None = None,
+) -> SourceSearchResponse:
+    active_policies = policies if policies is not None else SOURCE_POLICIES
     response = SourceSearchResponse(item, threshold, [], [], [])
     keys = jev.jev_api_keys()
     state = _KeyState()
     # Coordinators use a separate pool: none can block an I/O worker waiting for nested tasks.
     with ThreadPoolExecutor(max_workers=MAX_REQUEST_WORKERS) as requests_pool:
-        with ThreadPoolExecutor(max_workers=max(1, min(6, len(SOURCE_POLICIES)))) as coordinators:
+        with ThreadPoolExecutor(max_workers=max(1, min(6, len(active_policies)))) as coordinators:
             jobs = [
                 coordinators.submit(
                     _ProviderResolver(
@@ -565,7 +608,7 @@ def _resolve(manga, direct, item, threshold, candidate_limit) -> SourceSearchRes
                     ).run,
                     direct.get(provider, []),
                 )
-                for provider, policy in SOURCE_POLICIES.items()
+                for provider, policy in active_policies.items()
             ]
             for job in jobs:
                 work = job.result()

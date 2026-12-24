@@ -135,6 +135,9 @@ dmypy.json
 /tests/*
 !/tests/test_jev_cache.py
 !/tests/test_source_search.py
+!/tests/test_sources_tr.py
+!/tests/test_source_tapas.py
+!/tests/test_source_delitoon.py
 /test_*.py
 /test_*/
 /optimize_jev.py

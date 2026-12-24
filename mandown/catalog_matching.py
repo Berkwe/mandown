@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from difflib import SequenceMatcher
+from functools import lru_cache
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -36,11 +38,136 @@ def _search_webtoons(query: str) -> list[SourceSearchResult]:
     return webtoons.search(query)
 
 
+def _search_tortuga(query: str) -> list[SourceSearchResult]:
+    from .catalog_search import tortuga
+
+    return tortuga.search(query)
+
+
+def _search_mangawow(query: str) -> list[SourceSearchResult]:
+    from .catalog_search import mangawow
+
+    return mangawow.search(query)
+
+
+def _search_merlinscans(query: str) -> list[SourceSearchResult]:
+    from .catalog_search import merlinscans
+
+    return merlinscans.search(query)
+
+
+def _search_mangaokutr(query: str) -> list[SourceSearchResult]:
+    from .catalog_search import mangaokutr
+
+    return mangaokutr.search(query)
+
+
+def _search_uzaymanga(query: str) -> list[SourceSearchResult]:
+    from .catalog_search import uzaymanga
+
+    return uzaymanga.search(query)
+
+
+def _search_trmanga(query: str) -> list[SourceSearchResult]:
+    from .catalog_search import trmanga
+
+    return trmanga.search(query)
+
+
+def _search_tapas(query: str) -> list[SourceSearchResult]:
+    from .catalog_search import tapas
+
+    return tapas.search(query)
+
+
+def _search_delitoon_de(query: str) -> list[SourceSearchResult]:
+    from .catalog_search import delitoon
+
+    return delitoon.search_de(query)
+
+
+def _search_delitoon_fr(query: str) -> list[SourceSearchResult]:
+    from .catalog_search import delitoon
+
+    return delitoon.search_fr(query)
+
+
+TURKISH_PROVIDERS: tuple[str, ...] = (
+    "tortuga",
+    "mangawow",
+    "merlinscans",
+    "mangaokutr",
+    "uzaymanga",
+    "trmanga",
+)
+
 PROVIDERS: dict[str, Callable[[str], list[SourceSearchResult]]] = {
     "mangadex": _search_mangadex,
     "naver": _search_naver,
     "webtoons": _search_webtoons,
+    "tortuga": _search_tortuga,
+    "mangawow": _search_mangawow,
+    "merlinscans": _search_merlinscans,
+    "mangaokutr": _search_mangaokutr,
+    "uzaymanga": _search_uzaymanga,
+    "trmanga": _search_trmanga,
+    "tapas": _search_tapas,
+    "delitoon_de": _search_delitoon_de,
+    "delitoon_fr": _search_delitoon_fr,
 }
+
+
+def resolve_provider_names(spec: Sequence[str] | str) -> list[str]:
+    """Expand provider names/aliases ('tr', 'all_tr', 'all', comma-separated) into valid keys."""
+    tokens: list[str] = []
+    raw_items = [spec] if isinstance(spec, str) else list(spec)
+    for item in raw_items:
+        for part in str(item).split(","):
+            key = part.strip().lower()
+            if key:
+                tokens.append(key)
+    resolved: list[str] = []
+    for token in tokens:
+        if token in {"tr", "all_tr", "turkish"}:
+            names = list(TURKISH_PROVIDERS)
+        elif token == "all":
+            names = ["mangadex", "tapas", "delitoon_de", "delitoon_fr", *TURKISH_PROVIDERS]
+        elif token in PROVIDERS:
+            names = [token]
+        else:
+            valid = ", ".join(sorted(PROVIDERS))
+            raise ValueError(f"Unknown search provider {token!r}. Valid providers: {valid}, tr, all")
+        for name in names:
+            if name not in resolved:
+                resolved.append(name)
+    return resolved
+
+
+def search_providers(
+    query: str,
+    providers: Sequence[str] | str,
+    *,
+    max_workers: int = 6,
+) -> dict[str, list[SourceSearchResult]]:
+    """Search one or more catalog providers concurrently and return results keyed by provider."""
+    normalized = query.strip()
+    if not normalized:
+        raise ValueError("Search query cannot be empty.")
+    names = resolve_provider_names(providers)
+    if not names:
+        return {}
+    if len(names) == 1:
+        name = names[0]
+        return {name: PROVIDERS[name](normalized)}
+
+    results: dict[str, list[SourceSearchResult]] = {}
+    workers = min(len(names), max_workers)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(PROVIDERS[name], normalized): name for name in names}
+        for future in as_completed(futures):
+            name = futures[future]
+            results[name] = future.result()
+    return {name: results[name] for name in names}
 
 PROVIDER_ID_KEYS = {
     "mangadex": "mangadex_id",
@@ -72,9 +199,14 @@ CREATOR_ROLE_MARKERS = ("story", "art", "original", "creator", "character design
 ALIAS_LIMIT = 12
 
 
+_WORD_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+_NAME_SPLIT_RE = re.compile(r"[()/,]")
+
+
+@lru_cache(maxsize=4096)
 def normalize_text(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value).casefold()
-    return " ".join(re.findall(r"[^\W_]+", normalized, flags=re.UNICODE))
+    return " ".join(_WORD_RE.findall(normalized))
 
 
 def title_aliases(manga: AniListManga, limit: int = ALIAS_LIMIT) -> list[str]:
@@ -151,10 +283,11 @@ def dedupe_key(provider: str, result: SourceSearchResult) -> str:
     return f"id:{identifier}" if identifier else f"url:{canonical_url(result.url)}"
 
 
-def _name_variants(value: str) -> set[str]:
+@lru_cache(maxsize=2048)
+def _name_variants(value: str) -> frozenset[str]:
     variants = {normalize_text(value)}
-    variants.update(normalize_text(part) for part in re.split(r"[()/,]", value))
-    return {item for item in variants if item}
+    variants.update(normalize_text(part) for part in _NAME_SPLIT_RE.split(value))
+    return frozenset(item for item in variants if item)
 
 
 def local_candidate_score(
@@ -165,41 +298,46 @@ def local_candidate_score(
     candidate_authors: list[str],
     candidate_year: int | None,
 ) -> dict[str, float]:
-    normalized_aliases = [normalize_text(alias) for alias in aliases if normalize_text(alias)]
-    normalized_titles = [
-        normalize_text(title) for title in candidate_titles if normalize_text(title)
-    ]
-    exact = any(title == alias for title in normalized_titles for alias in normalized_aliases)
-    similarity = max(
-        (
-            SequenceMatcher(None, title, alias).ratio()
-            for title in normalized_titles
-            for alias in normalized_aliases
-        ),
-        default=0.0,
-    )
-    token_overlap = max(
-        (
-            len(set(title.split()) & set(alias.split()))
-            / len(set(title.split()) | set(alias.split()))
-            for title in normalized_titles
-            for alias in normalized_aliases
-            if set(title.split()) | set(alias.split())
-        ),
-        default=0.0,
-    )
-    title_score = 100.0 if exact else similarity * 70 + token_overlap * 20
+    normalized_aliases = [norm for alias in aliases if (norm := normalize_text(alias))]
+    normalized_titles = [norm for title in candidate_titles if (norm := normalize_text(title))]
+    alias_set = set(normalized_aliases)
+    exact = any(title in alias_set for title in normalized_titles)
+    if exact:
+        title_score = 100.0
+    else:
+        matcher = SequenceMatcher(None)
+        similarity = 0.0
+        for alias in normalized_aliases:
+            matcher.set_seq2(alias)
+            for title in normalized_titles:
+                matcher.set_seq1(title)
+                if matcher.quick_ratio() > similarity:
+                    ratio = matcher.ratio()
+                    if ratio > similarity:
+                        similarity = ratio
 
-    anchor_names = (
-        set().union(*(_name_variants(name) for name in creator_aliases))
-        if creator_aliases
-        else set()
-    )
-    candidate_names = (
-        set().union(*(_name_variants(name) for name in candidate_authors))
-        if candidate_authors
-        else set()
-    )
+        alias_token_sets = [frozenset(alias.split()) for alias in normalized_aliases]
+        title_token_sets = [frozenset(title.split()) for title in normalized_titles]
+        token_overlap = 0.0
+        for t_set in title_token_sets:
+            if not t_set:
+                continue
+            for a_set in alias_token_sets:
+                if not a_set:
+                    continue
+                inter = len(t_set & a_set)
+                if inter:
+                    overlap = inter / (len(t_set) + len(a_set) - inter)
+                    if overlap > token_overlap:
+                        token_overlap = overlap
+        title_score = similarity * 70 + token_overlap * 20
+
+    anchor_names: set[str] = set()
+    for name in creator_aliases:
+        anchor_names.update(_name_variants(name))
+    candidate_names: set[str] = set()
+    for name in candidate_authors:
+        candidate_names.update(_name_variants(name))
     overlaps = {
         (left, right)
         for left in anchor_names
