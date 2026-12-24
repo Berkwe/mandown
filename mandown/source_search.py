@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from . import catalog_matching as catalogs
-from . import jev
+from . import jev, llm_matcher
 from .anilist import AniListClient, AniListFieldSet, AniListManga
+from .llm_matcher import OpenAICompatConfig
 from .search import _to_search_item
 from .search_common import SearchItem
 from .sources.base_source import SourceSearchResult
@@ -131,22 +132,38 @@ def validate_options(threshold: float, candidate_limit: int) -> None:
         raise ValueError("candidate_limit must be a positive integer.")
 
 
+def _resolve_matcher(
+    matcher: str | None,
+    openai_config: OpenAICompatConfig | None,
+) -> tuple[Literal["jev", "openai"], OpenAICompatConfig | None]:
+    raw = (matcher or os.environ.get("MANDOWN_AI_PROVIDER") or "jev").strip().lower()
+    if raw not in {"jev", "openai"}:
+        raise ValueError(f"Unsupported matcher {matcher!r}; expected 'jev' or 'openai'.")
+    if raw == "openai":
+        return "openai", openai_config or OpenAICompatConfig.from_env()
+    return "jev", None
+
+
 async def search_sources(
     anilist_id: int,
     *,
     threshold: float = jev.DEFAULT_THRESHOLD,
     candidate_limit: int = 3,
     enabled_providers: Sequence[str] | str | None = None,
+    matcher: Literal["jev", "openai"] | None = None,
+    openai_config: OpenAICompatConfig | None = None,
 ) -> SourceSearchResponse:
     """Resolve missing catalogs after selection; threshold uses percentages (0..100).
 
-    Credentials are read from JEVMODEL_API_KEY and its numbered fallback variables.
-    AniList lookup errors raise; individual source/JEV errors are returned in diagnostics.
+    Supports both JEV (`matcher="jev"`, default) and any OpenAI-compatible 3rd-party
+    LLM (`matcher="openai"` + `OpenAICompatConfig` or `MANDOWN_OPENAI_*` env vars).
+    AniList lookup errors raise; individual source/AI errors are returned in diagnostics.
     candidate_limit applies separately to primary and fallback phases.
     No chapter lists or chapter images are fetched; trusted links need no metadata request.
     """
     started = time.perf_counter()
     validate_options(threshold, candidate_limit)
+    resolved_matcher, resolved_openai_config = _resolve_matcher(matcher, openai_config)
     detail_started = time.perf_counter()
     try:
         async with AniListClient() as client:
@@ -178,7 +195,15 @@ async def search_sources(
     policies = _active_policies(enabled_providers)
     resolution_started = time.perf_counter()
     response = await asyncio.to_thread(
-        _resolve, manga, direct, item, float(threshold), candidate_limit, policies
+        _resolve,
+        manga,
+        direct,
+        item,
+        float(threshold),
+        candidate_limit,
+        policies,
+        resolved_matcher,
+        resolved_openai_config,
     )
     response.timings.update(
         {
@@ -189,6 +214,49 @@ async def search_sources(
     )
     _save_runtime_log(response)
     return response
+
+
+async def discover_third_party_sources(
+    query_or_id: str | int,
+    *,
+    providers: Sequence[str] | str = "third_party",
+    matcher: Literal["jev", "openai"] | None = None,
+    openai_config: OpenAICompatConfig | None = None,
+    threshold: float = jev.DEFAULT_THRESHOLD,
+    candidate_limit: int = 3,
+) -> SourceSearchResponse:
+    """Fetch all webtoon names from AniList, search ONLY 3rd-party sites in parallel,
+    and merge matching results via AI (OpenAI-compatible or JEV) with SQLite caching.
+
+    Official AniList catalog platforms (`webtoons`, `naver`, `tapas`, `delitoon_*`)
+    are strictly excluded from text search and are only accepted from direct AniList links.
+    """
+    if isinstance(query_or_id, bool):
+        raise ValueError("query_or_id must be a manga title string or positive AniList ID.")
+    if isinstance(query_or_id, int):
+        anilist_id = query_or_id
+    else:
+        title_query = str(query_or_id).strip()
+        if not title_query:
+            raise ValueError("Webtoon title cannot be empty.")
+        async with AniListClient() as client:
+            search_resp = await client.search_manga(title_query, per_page=5)
+        if not search_resp.items:
+            raise ValueError(f"No AniList manga found for {title_query!r}.")
+        anilist_id = search_resp.items[0].id
+
+    requested = catalogs.resolve_provider_names(providers)
+    third_party_only = [
+        name for name in requested if name not in catalogs.ANILIST_CATALOG_PROVIDERS
+    ]
+    return await search_sources(
+        anilist_id,
+        threshold=threshold,
+        candidate_limit=candidate_limit,
+        enabled_providers=third_party_only,
+        matcher=matcher,
+        openai_config=openai_config,
+    )
 
 
 def _save_runtime_log(response: SourceSearchResponse) -> None:
@@ -208,7 +276,7 @@ def _save_runtime_log(response: SourceSearchResponse) -> None:
 
 def write_search_log(row: dict[str, Any]) -> None:
     path = Path(os.environ.get("MANDOWN_SEARCH_LOG", "search_logs/search.jsonl"))
-    keys = jev.jev_api_keys()
+    keys = [*jev.jev_api_keys(), *llm_matcher.openai_api_keys()]
     if keys:
         def redact(value):
             if isinstance(value, str):
@@ -270,6 +338,8 @@ class _ProviderResolver:
         executor: ThreadPoolExecutor,
         keys: list[str],
         key_state: _KeyState,
+        matcher: Literal["jev", "openai"] = "jev",
+        openai_config: OpenAICompatConfig | None = None,
     ):
         self.manga = manga
         self.title = item.title
@@ -280,6 +350,8 @@ class _ProviderResolver:
         self.executor = executor
         self.keys = keys
         self.key_state = key_state
+        self.matcher = matcher
+        self.openai_config = openai_config
         self.work = _ProviderWork(ProviderResolution(provider))
         self.aliases = catalogs.title_aliases(manga)
         self.anchor = catalogs.anchor_candidate(manga, item.urls["anilist"] or item.url)
@@ -418,16 +490,25 @@ class _ProviderResolver:
                     "comparison": None,
                     "jev_seconds": 0.0,
                 }
-            state = self.key_state.snapshot()
             started = time.perf_counter()
-            try:
-                comparison = jev.call_jev(
-                    self.anchor, hydrated, self.keys, self.threshold, key_state=state
-                )
-            except Exception as error:
-                comparison = {"status": "error", "error": str(error), "percentage": None}
-            finally:
-                self.key_state.advance(state)
+            if self.matcher == "openai":
+                config = self.openai_config or OpenAICompatConfig.from_env()
+                try:
+                    comparison = llm_matcher.call_openai_matcher(
+                        self.anchor, hydrated, config, self.threshold
+                    )
+                except Exception as error:
+                    comparison = {"status": "error", "error": str(error), "percentage": None}
+            else:
+                state = self.key_state.snapshot()
+                try:
+                    comparison = jev.call_jev(
+                        self.anchor, hydrated, self.keys, self.threshold, key_state=state
+                    )
+                except Exception as error:
+                    comparison = {"status": "error", "error": str(error), "percentage": None}
+                finally:
+                    self.key_state.advance(state)
             return {
                 "hydrated": hydrated,
                 "metadata_seconds": metadata_seconds,
@@ -508,7 +589,8 @@ class _ProviderResolver:
         if not accepted:
             return False
         _, best, hydrated = max(accepted, key=lambda pair: pair[0])
-        self.accept(best, "SAME_JEV", hydrated=hydrated)
+        accept_method = "SAME_OPENAI" if self.matcher == "openai" else "SAME_JEV"
+        self.accept(best, accept_method, hydrated=hydrated)
         return True
 
     def phase(self, aliases: list[str], name: str) -> bool:
@@ -585,10 +667,12 @@ def _resolve(
     threshold,
     candidate_limit,
     policies: dict[str, ProviderPolicy] | None = None,
+    matcher: Literal["jev", "openai"] = "jev",
+    openai_config: OpenAICompatConfig | None = None,
 ) -> SourceSearchResponse:
     active_policies = policies if policies is not None else SOURCE_POLICIES
     response = SourceSearchResponse(item, threshold, [], [], [])
-    keys = jev.jev_api_keys()
+    keys = [*jev.jev_api_keys(), *llm_matcher.openai_api_keys(openai_config)]
     state = _KeyState()
     # Coordinators use a separate pool: none can block an I/O worker waiting for nested tasks.
     with ThreadPoolExecutor(max_workers=MAX_REQUEST_WORKERS) as requests_pool:
@@ -605,6 +689,8 @@ def _resolve(
                         requests_pool,
                         keys,
                         state,
+                        matcher=matcher,
+                        openai_config=openai_config,
                     ).run,
                     direct.get(provider, []),
                 )

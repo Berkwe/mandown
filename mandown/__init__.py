@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     )
     from .io import MD_METADATA_FILE
     from .jev_cache import JevCache
+    from .llm_matcher import OpenAICompatConfig, call_openai_matcher
     from .processor import (
         ProcessConfig,
         ProcessOps,
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
         ProviderResolution,
         SourceLink,
         SourceSearchResponse,
+        discover_third_party_sources,
         search_sources,
     )
 
@@ -120,8 +122,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "AniListTimeoutError": (".errors", "AniListTimeoutError"),
     "SourceResponseError": (".errors", "SourceResponseError"),
     "MD_METADATA_FILE": (".io", "MD_METADATA_FILE"),
-    # jev / processor / search / source_search
+    # jev / llm / processor / search / source_search
     "JevCache": (".jev_cache", "JevCache"),
+    "OpenAICompatConfig": (".llm_matcher", "OpenAICompatConfig"),
+    "call_openai_matcher": (".llm_matcher", "call_openai_matcher"),
     "ProcessConfig": (".processor", "ProcessConfig"),
     "ProcessOps": (".processor", "ProcessOps"),
     "ProcessOptionMismatchError": (".processor", "ProcessOptionMismatchError"),
@@ -134,12 +138,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "ProviderResolution": (".source_search", "ProviderResolution"),
     "SourceLink": (".source_search", "SourceLink"),
     "SourceSearchResponse": (".source_search", "SourceSearchResponse"),
+    "discover_third_party_sources": (".source_search", "discover_third_party_sources"),
     "search_sources": (".source_search", "search_sources"),
     # submodules commonly imported via `from mandown import cli, api, io, sources, ...`
     "api": (".api", None),
     "cli": (".cli", None),
     "io": (".io", None),
     "jev": (".jev", None),
+    "llm_matcher": (".llm_matcher", None),
     "sources": (".sources", None),
     "catalog_matching": (".catalog_matching", None),
     "source_search": (".source_search", None),

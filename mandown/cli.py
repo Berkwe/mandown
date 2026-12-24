@@ -300,10 +300,10 @@ def search_command(
 def sources_command(
     anilist_id: int = typer.Argument(..., help="AniList manga ID selected from search results."),
     threshold: float = typer.Option(
-        DEFAULT_THRESHOLD, "--threshold", help="JEV percentage threshold, 0–100."
+        DEFAULT_THRESHOLD, "--threshold", help="AI match percentage threshold, 0–100."
     ),
     candidate_limit: int = typer.Option(
-        3, "--candidate-limit", help="New JEV candidates per search phase."
+        3, "--candidate-limit", help="New AI candidates per search phase."
     ),
     json_output: bool = typer.Option(
         False, "--json", help="Print merged sources and diagnostics as JSON."
@@ -311,7 +311,21 @@ def sources_command(
     providers: str | None = typer.Option(
         None,
         "--providers",
-        help="Optional extra search providers to enable (e.g. 'tr', 'mangaokutr,trmanga', 'all').",
+        help="Optional extra search providers to enable (e.g. 'third_party', 'tr', 'mangaokutr,trmanga').",
+    ),
+    matcher: str | None = typer.Option(
+        None,
+        "--matcher",
+        help="AI matcher backend: 'jev' (default) or 'openai' (any OpenAI-compatible provider).",
+    ),
+    openai_base_url: str | None = typer.Option(
+        None, "--openai-base-url", help="Base URL for OpenAI-compatible API (e.g. Groq/OpenRouter/Ollama)."
+    ),
+    openai_model: str | None = typer.Option(
+        None, "--openai-model", help="Model name for OpenAI-compatible provider."
+    ),
+    openai_api_key: str | None = typer.Option(
+        None, "--openai-api-key", help="API key for OpenAI-compatible provider (or use MANDOWN_OPENAI_API_KEY)."
     ),
 ) -> None:
     """Resolve source links for a selected AniList manga without fetching chapters."""
@@ -322,18 +336,102 @@ def sources_command(
         }
         if isinstance(providers, str) and providers.strip():
             kwargs["enabled_providers"] = providers
+        if isinstance(matcher, str) and matcher.strip():
+            kwargs["matcher"] = matcher.strip().lower()
+        if any(isinstance(v, str) and v.strip() for v in (openai_base_url, openai_model, openai_api_key)):
+            from .llm_matcher import OpenAICompatConfig
+
+            kwargs["openai_config"] = OpenAICompatConfig.from_env(
+                base_url=openai_base_url if isinstance(openai_base_url, str) else None,
+                model=openai_model if isinstance(openai_model, str) else None,
+                api_key=openai_api_key if isinstance(openai_api_key, str) else None,
+            )
         result = asyncio.run(_get_search_sources_fn()(anilist_id, **kwargs))
+    except (AniListError, ValueError) as error:
+        from .jev import jev_api_keys
+        from .llm_matcher import openai_api_keys
+
+        message = str(error)
+        for key in [*jev_api_keys(), *openai_api_keys()]:
+            message = message.replace(key, "[REDACTED]")
+        typer.secho(f"Source discovery failed: {message}", fg=typer.colors.RED)
+        raise typer.Exit(1) from error
+    _print_source_search_result(result, json_output=json_output)
+
+
+@app.command(name="discover")
+def discover_command(
+    title: str = typer.Argument(..., help="Webtoon/manga title (or AniList ID) to discover across 3rd-party sites."),
+    providers: str = typer.Option(
+        "third_party",
+        "--providers",
+        help="3rd-party providers to search (default: 'third_party'; official AniList sites like webtoons/naver are excluded).",
+    ),
+    matcher: str | None = typer.Option(
+        None,
+        "--matcher",
+        help="AI matcher backend: 'jev' or 'openai' (defaults to MANDOWN_AI_PROVIDER or 'jev').",
+    ),
+    openai_base_url: str | None = typer.Option(
+        None, "--openai-base-url", help="Base URL for OpenAI-compatible API."
+    ),
+    openai_model: str | None = typer.Option(
+        None, "--openai-model", help="Model name for OpenAI-compatible provider."
+    ),
+    openai_api_key: str | None = typer.Option(
+        None, "--openai-api-key", help="API key for OpenAI-compatible provider."
+    ),
+    threshold: float = typer.Option(
+        DEFAULT_THRESHOLD, "--threshold", help="AI match percentage threshold, 0–100."
+    ),
+    candidate_limit: int = typer.Option(
+        3, "--candidate-limit", help="New AI candidates per search phase."
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="Print merged sources and diagnostics as JSON."
+    ),
+) -> None:
+    """Fetch all title aliases from AniList, search ONLY 3rd-party sites in parallel, and merge via AI."""
+    from .llm_matcher import OpenAICompatConfig, openai_api_keys
+    from .source_search import discover_third_party_sources
+
+    query_or_id: str | int = int(title) if title.strip().isdigit() else title
+    cfg = (
+        OpenAICompatConfig.from_env(
+            base_url=openai_base_url if isinstance(openai_base_url, str) else None,
+            model=openai_model if isinstance(openai_model, str) else None,
+            api_key=openai_api_key if isinstance(openai_api_key, str) else None,
+        )
+        if any(isinstance(v, str) and v.strip() for v in (openai_base_url, openai_model, openai_api_key))
+        else None
+    )
+    try:
+        result = asyncio.run(
+            discover_third_party_sources(
+                query_or_id,
+                providers=providers,
+                matcher=matcher.strip().lower() if isinstance(matcher, str) and matcher.strip() else None,
+                openai_config=cfg,
+                threshold=threshold,
+                candidate_limit=candidate_limit,
+            )
+        )
     except (AniListError, ValueError) as error:
         from .jev import jev_api_keys
 
         message = str(error)
-        for key in jev_api_keys():
+        for key in [*jev_api_keys(), *openai_api_keys(cfg)]:
             message = message.replace(key, "[REDACTED]")
-        typer.secho(f"Source discovery failed: {message}", fg=typer.colors.RED)
+        typer.secho(f"Discovery failed: {message}", fg=typer.colors.RED)
         raise typer.Exit(1) from error
+    _print_source_search_result(result, json_output=json_output)
+
+
+def _print_source_search_result(result, *, json_output: bool) -> None:
     if json_output:
         typer.echo(json.dumps(result.asdict(), ensure_ascii=False, allow_nan=False))
         return
+    anilist_id = result.item.identifiers.get("anilist_id")
     typer.echo(f"[{anilist_id}] {result.item.title} (threshold={result.threshold:g}%)")
     for provider in result.providers:
         typer.echo(f"  {provider.provider}: {provider.resolution}")
