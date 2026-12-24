@@ -4,19 +4,23 @@ Source file for comic.naver.com
 # pylint: disable=invalid-name
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 import requests
-from bs4 import BeautifulSoup
+from lxml import html as lxml_html
 
 from ..base import BaseChapter, BaseMetadata
-from ..request_utils import USER_AGENT
+from ..request_utils import USER_AGENT, http_get
 from .common_source import CommonSource
+
+_ORIG_REQUESTS_GET = requests.get
 
 
 class NaverWebtoonSource(CommonSource):
     name = "Naver Webtoon"
     domains = ["https://comic.naver.com", "https://m.comic.naver.com"]
+    parallel_query = True
     headers = {
         "Referer": "https://m.comic.naver.com/",
         "User-Agent": USER_AGENT,
@@ -48,15 +52,8 @@ class NaverWebtoonSource(CommonSource):
     def _fetch_chapter_list(self) -> list[BaseChapter]:
         chapters: list[BaseChapter] = []
         seen_chapter_numbers: set[str] = set()
-        page = 1
-        while True:
-            data = self._get_json(
-                f"https://comic.naver.com/api/article/list?titleId={self.title_id}&page={page}"
-            )
-            articles = data.get("articleList", [])
-            if not articles:
-                break
 
+        def _append_articles(articles: list[dict]) -> int:
             added_count = 0
             for article in articles:
                 chapter_number = str(article["no"])
@@ -73,22 +70,61 @@ class NaverWebtoonSource(CommonSource):
                         chapter_number=chapter_number,
                     )
                 )
+            return added_count
 
-            if added_count == 0:
-                break
-            page += 1
+        def _fetch_page(page_num: int) -> dict:
+            return self._get_json(
+                f"https://comic.naver.com/api/article/list?titleId={self.title_id}&page={page_num}"
+            )
+
+        first_data = _fetch_page(1)
+        first_articles = first_data.get("articleList", [])
+        if not first_articles:
+            return []
+        _append_articles(first_articles)
+
+        page_info = first_data.get("pageInfo")
+        total_pages = (
+            page_info.get("totalPages")
+            if isinstance(page_info, dict) and isinstance(page_info.get("totalPages"), int)
+            else None
+        )
+        if total_pages is not None and total_pages > 1:
+            remaining_pages = list(range(2, total_pages + 1))
+            max_workers = min(8, len(remaining_pages))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for data in pool.map(_fetch_page, remaining_pages):
+                    articles = data.get("articleList", [])
+                    if articles:
+                        _append_articles(articles)
+        elif total_pages is None:
+            page = 2
+            while True:
+                data = _fetch_page(page)
+                articles = data.get("articleList", [])
+                if not articles:
+                    break
+                if _append_articles(articles) == 0:
+                    break
+                page += 1
 
         chapters.reverse()
         return chapters
 
     def _fetch_chapter_image_list(self, chapter: BaseChapter) -> list[str]:
-        soup = BeautifulSoup(
-            requests.get(chapter.url, headers=self.headers, timeout=20).text,
-            "lxml",
-        )
+        if requests.get is _ORIG_REQUESTS_GET:
+            text = http_get(chapter.url, headers=self.headers, timeout=20).text
+        else:
+            text = requests.get(chapter.url, headers=self.headers, timeout=20).text
+        if not text:
+            return []
 
+        doc = lxml_html.fromstring(text)
         images: list[str] = []
-        for image in soup.select(".toon_view_lst img.toon_image"):
+        for image in doc.xpath(
+            '//*[contains(concat(" ", normalize-space(@class), " "), " toon_view_lst ")]'
+            '//img[contains(concat(" ", normalize-space(@class), " "), " toon_image ")]'
+        ):
             src = image.get("data-src") or image.get("src")
             if src and "bg_transparency" not in src:
                 images.append(urljoin(chapter.url, src))
@@ -104,6 +140,8 @@ class NaverWebtoonSource(CommonSource):
         return self._info
 
     def _get_json(self, url: str) -> dict:
+        if requests.get is _ORIG_REQUESTS_GET:
+            return http_get(url, headers=self.headers, timeout=20).json()
         return requests.get(url, headers=self.headers, timeout=20).json()
 
     def _title_url(self) -> str:

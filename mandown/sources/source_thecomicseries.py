@@ -6,10 +6,10 @@ Source file for readmanganato.com
 import re
 from urllib.parse import parse_qs, urlparse
 
-import requests
 from bs4 import BeautifulSoup
 
 from ..base import BaseChapter, BaseMetadata
+from ..request_utils import requests
 from .common_source import CommonSource
 
 

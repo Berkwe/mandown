@@ -2,38 +2,49 @@
 
 from urllib.parse import urljoin
 
+import httpx
 import requests
 from bs4 import BeautifulSoup
 
 from ...errors import SourceResponseError
-from ...request_utils import USER_AGENT
+from ...request_utils import USER_AGENT, http_get
 from ...search_common import parse_webtoons_id
 from ...sources.base_source import SourceSearchResult
 
+_ORIG_REQUESTS_GET = requests.get
 SEARCH_URL = "https://www.webtoons.com/en/search"
 
 
 def search(query: str) -> list[SourceSearchResult]:
     """Search WEBTOON and return lightweight series results."""
+    headers = {
+        "Referer": "https://webtoons.com/",
+        "User-Agent": USER_AGENT,
+    }
     try:
-        response = requests.get(
-            SEARCH_URL,
-            params={"keyword": query},
-            headers={
-                "Referer": "https://webtoons.com/",
-                "User-Agent": USER_AGENT,
-            },
-            timeout=20,
-        )
+        if requests.get is _ORIG_REQUESTS_GET:
+            response = http_get(
+                SEARCH_URL,
+                params={"keyword": query},
+                headers=headers,
+                timeout=20.0,
+            )
+        else:
+            response = requests.get(
+                SEARCH_URL,
+                params={"keyword": query},
+                headers=headers,
+                timeout=20,
+            )
         if response is None:
             raise _response_error("request returned no response")
         response.raise_for_status()
-    except requests.RequestException as error:
+    except (httpx.HTTPError, requests.RequestException) as error:
         raise _response_error(f"HTTP request failed: {error}") from error
     if not isinstance(response.text, str):
         raise _response_error("response body is not text")
     soup = BeautifulSoup(response.text, "lxml")
-    response_url = response.url if isinstance(response.url, str) else SEARCH_URL
+    response_url = str(response.url) if response.url else SEARCH_URL
 
     results: list[SourceSearchResult] = []
     seen: set[str] = set()

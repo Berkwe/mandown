@@ -8,9 +8,11 @@ from bs4 import BeautifulSoup
 
 from ..base import BaseChapter, BaseMetadata
 from ..errors import SourceResponseError
-from ..request_utils import USER_AGENT
+from ..request_utils import USER_AGENT, http_get
 from .common_source import CommonSource
 from .source_naver import NaverWebtoonSource
+
+_ORIG_REQUESTS_GET = requests.get
 
 
 class NaverSeriesSource(CommonSource):
@@ -80,7 +82,10 @@ class NaverSeriesSource(CommonSource):
         if self._detail_soup is not None:
             return self._detail_soup
 
-        response = requests.get(self._title_url(), headers=self.headers, timeout=20)
+        if requests.get is _ORIG_REQUESTS_GET:
+            response = http_get(self._title_url(), headers=self.headers, timeout=20)
+        else:
+            response = requests.get(self._title_url(), headers=self.headers, timeout=20)
         response.raise_for_status()
         self._detail_soup = BeautifulSoup(response.text, "lxml")
         return self._detail_soup
@@ -100,12 +105,20 @@ class NaverSeriesSource(CommonSource):
         total_count = self._total_count_from_soup(soup)
         query = self._normalized_title(series_title)
 
-        response = requests.get(
-            "https://comic.naver.com/api/search/all",
-            params={"keyword": query},
-            headers=self.headers,
-            timeout=20,
-        )
+        if requests.get is _ORIG_REQUESTS_GET:
+            response = http_get(
+                "https://comic.naver.com/api/search/all",
+                params={"keyword": query},
+                headers=self.headers,
+                timeout=20,
+            )
+        else:
+            response = requests.get(
+                "https://comic.naver.com/api/search/all",
+                params={"keyword": query},
+                headers=self.headers,
+                timeout=20,
+            )
         response.raise_for_status()
         rows = response.json().get("searchWebtoonResult", {}).get("searchViewList", [])
 

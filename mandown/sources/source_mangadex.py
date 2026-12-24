@@ -4,10 +4,11 @@ Source file for mangadex.org
 # pylint: disable=invalid-name
 
 import re
-import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import httpx
 import requests
 from bs4 import BeautifulSoup
 from natsort import natsorted
@@ -15,13 +16,14 @@ from slugify import slugify
 
 from ..base import BaseChapter, BaseMetadata
 from ..errors import SourceResponseError
-from ..request_utils import USER_AGENT
+from ..request_utils import API_USER_AGENT, http_get
 from .common_source import CommonSource
 
 
 class MangaDexSource(CommonSource):
     name = "MangaDex"
     domains = ["https://mangadex.org"]
+    headers = {"User-Agent": API_USER_AGENT}
 
     def __init__(self, url: str) -> None:
         super().__init__(url)
@@ -138,12 +140,17 @@ class MangaDexSource(CommonSource):
         return genres
 
     def _fetch_chapter_list(self) -> list[BaseChapter]:
-        preferred_chapters = self._fetch_chapter_feed(self.lang_code)
+        # Fetch preferred-language feed and aggregate count concurrently to save a full RTT.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            preferred_future = pool.submit(self._fetch_chapter_feed, self.lang_code)
+            aggregate_future = pool.submit(self._fetch_aggregate_chapter_count)
+            preferred_chapters = preferred_future.result()
+            aggregate_count = aggregate_future.result()
+
         chapters_by_number = {self._chapter_number_key(c): c for c in preferred_chapters}
 
         # MangaDex's title page shows the aggregate chapter list. If the preferred
         # language has gaps, fill those chapter numbers from the full feed.
-        aggregate_count = self._fetch_aggregate_chapter_count()
         if aggregate_count > len(chapters_by_number):
             for c in self._fetch_chapter_feed():
                 chapters_by_number.setdefault(self._chapter_number_key(c), c)
@@ -188,34 +195,62 @@ class MangaDexSource(CommonSource):
         return f"{chapter_number_slug}. {title_slug}"
 
     def _fetch_chapter_feed(self, lang_code: str | None = None) -> list[dict]:
-        chapters: list[dict] = []
-        offset = 0
         limit = 500
-        while True:
-            lang_param = f"&translatedLanguage[]={lang_code}" if lang_code else ""
-            api_url = (
+        lang_param = f"&translatedLanguage[]={lang_code}" if lang_code else ""
+
+        def _page_url(page_offset: int) -> str:
+            return (
                 f"https://api.mangadex.org/manga/{self.id}/"
-                f"feed?limit={limit}&offset={offset}{lang_param}"
+                f"feed?limit={limit}&offset={page_offset}{lang_param}"
                 "&order[volume]=asc&order[chapter]=asc"
             )
-            payload = self._json_object(self._get(api_url), api_url)
-            data = self._sequence(payload.get("data"))
+
+        def _extract_valid(data: list) -> list[dict]:
+            valid: list[dict] = []
             for chapter in data:
                 if not isinstance(chapter, dict):
                     continue
                 chapter_id = chapter.get("id")
                 attributes = chapter.get("attributes")
                 if isinstance(chapter_id, str) and isinstance(attributes, dict):
-                    chapters.append(chapter)
+                    valid.append(chapter)
+            return valid
 
+        first_url = _page_url(0)
+        first_payload = self._json_object(self._get(first_url), first_url)
+        first_data = self._sequence(first_payload.get("data"))
+        chapters = _extract_valid(first_data)
+        if not first_data:
+            return chapters
+
+        total = first_payload.get("total")
+        if isinstance(total, int):
+            if len(first_data) >= total:
+                return chapters
+            remaining_offsets = list(range(len(first_data), total, limit))
+            if remaining_offsets:
+                def _fetch_page(page_offset: int) -> list[dict]:
+                    url = _page_url(page_offset)
+                    payload = self._json_object(self._get(url), url)
+                    return _extract_valid(self._sequence(payload.get("data")))
+
+                max_workers = min(4, len(remaining_offsets))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    for page_chapters in pool.map(_fetch_page, remaining_offsets):
+                        chapters.extend(page_chapters)
+            return chapters
+
+        # Fallback sequential pagination if `total` is absent/non-integer.
+        offset = len(first_data)
+        if len(first_data) < limit:
+            return chapters
+        while True:
+            api_url = _page_url(offset)
+            payload = self._json_object(self._get(api_url), api_url)
+            data = self._sequence(payload.get("data"))
+            chapters.extend(_extract_valid(data))
             offset += len(data)
-            total = payload.get("total")
-            if not data:
-                break
-            if isinstance(total, int):
-                if offset >= total:
-                    break
-            elif len(data) < limit:
+            if not data or len(data) < limit:
                 break
         return chapters
 
@@ -322,62 +357,37 @@ class MangaDexSource(CommonSource):
         )
 
     @staticmethod
-    def _get(url: str) -> requests.Response:
+    def _get(url: str) -> httpx.Response | requests.Response:
         """
-        A wrapper of requests.get for MangaDex with
-        rudimentary rate-limit processing
+        Pooled HTTP/2 GET wrapper for MangaDex API with rate-limit handling.
+        Uses a clean client User-Agent (not a spoofed browser UA) so MangaDex's
+        API responds directly with JSON without browser anti-bot pages.
         """
-        for _ in range(3):
-            r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=5)
-            if r.status_code == 400 and "Unsupported Browser" in r.text:
-                r = MangaDexSource._get_with_curl(url)
+        headers = {"User-Agent": API_USER_AGENT, "Accept": "application/json"}
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                r = http_get(url, headers=headers, timeout=15.0)
+            except httpx.HTTPError as error:
+                last_error = error
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"MangaDex request failed: {error}") from error
+
             if r.status_code == 200:
-                break
-            elif r.status_code == 404:
+                return r
+            if r.status_code == 404:
                 raise RuntimeError(
                     "This chapter is not downloadable from MangaDex. If you "
                     "believe this to be an error, please open a GitHub issue."
                 )
-            time.sleep(1)
-        else:
-            raise RuntimeError("MangaDex is probably rate-limiting us, try again later?")
-        return r
-
-    @staticmethod
-    def _get_with_curl(url: str) -> requests.Response:
-        """
-        MangaDex currently rejects Python requests' TLS/browser fingerprint in
-        some regions. curl gets the same public response as a regular browser.
-        """
-        completed = subprocess.run(
-            [
-                "curl",
-                "-sS",
-                "-L",
-                "--globoff",
-                "--max-time",
-                "20",
-                "-w",
-                "\n%{http_code}",
-                url,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        response = requests.Response()
-        response.url = url
-        response.encoding = "utf-8"
-
-        if completed.returncode != 0:
-            response.status_code = 0
-            response._content = completed.stderr.encode()  # pylint: disable=protected-access
-            return response
-
-        body, _, status_code = completed.stdout.rpartition("\n")
-        response.status_code = int(status_code)
-        response._content = body.encode()  # pylint: disable=protected-access
-        return response
+            retry_after = r.headers.get("Retry-After")
+            delay = float(retry_after) if retry_after and retry_after.isdigit() else (attempt + 1)
+            time.sleep(min(delay, 5.0))
+        if last_error is not None:
+            raise RuntimeError(f"MangaDex request failed: {last_error}") from last_error
+        raise RuntimeError("MangaDex is probably rate-limiting us, try again later?")
 
 
 def get_class() -> type[CommonSource]:

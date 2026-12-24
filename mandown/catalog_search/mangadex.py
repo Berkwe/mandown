@@ -1,5 +1,6 @@
 """MangaDex candidate search for selected-AniList source discovery."""
 
+import httpx
 import requests
 
 from ..errors import SourceResponseError
@@ -18,7 +19,7 @@ def search(query: str) -> list[SourceSearchResult]:
     )
     try:
         response = MangaDexSource._get(api_url)
-    except (requests.RequestException, RuntimeError) as error:
+    except (httpx.HTTPError, requests.RequestException, RuntimeError) as error:
         raise SourceResponseError(
             f"MangaDex response error: url={api_url}, request failed: {error}"
         ) from error
