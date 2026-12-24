@@ -8,19 +8,24 @@ import time
 from typing import Any
 from urllib.parse import urljoin
 
+import httpx
 import requests
 from bs4 import BeautifulSoup
+from lxml import html as lxml_html
 
 from ..base import BaseChapter, BaseMetadata
 from ..errors import SourceResponseError
-from ..request_utils import USER_AGENT
+from ..request_utils import USER_AGENT, http_get
 from .common_source import CommonSource
+
+_ORIG_REQUESTS_GET = requests.get
 
 
 class WebtoonsSource(CommonSource):
     name = "Webtoons"
     domains = ["https://webtoons.com"]
     headers = {"Referer": "https://webtoons.com/"}
+    parallel_query = True
     request_timeout = 20
     max_request_attempts = 3
     retry_backoff_seconds = 0.25
@@ -132,11 +137,12 @@ class WebtoonsSource(CommonSource):
         return chapters
 
     def fetch_chapter_image_list(self, chapter: BaseChapter) -> list[str]:
-        soup = BeautifulSoup(requests.get(chapter.url).text, "lxml")
-        images: list[str] = []
-        for c in soup.select("div#_imageList > img"):
-            images.append(c["data-url"])
-        return images
+        response = self._request(chapter.url, expected_content_type="text/html")
+        text = response.text
+        if not text:
+            return []
+        doc = lxml_html.fromstring(text)
+        return [str(url) for url in doc.xpath('//div[@id="_imageList"]/img/@data-url') if url]
 
     @property
     def _mobile_api_url(self) -> str:
@@ -199,21 +205,37 @@ class WebtoonsSource(CommonSource):
         self._desktop_status_code = response.status_code
         return BeautifulSoup(response.text, "lxml")
 
-    def _request(self, url: str, *, expected_content_type: str) -> requests.Response:
+    def _request(
+        self, url: str, *, expected_content_type: str
+    ) -> httpx.Response | requests.Response:
         headers = {**self.headers, "User-Agent": USER_AGENT}
+        use_pooled_http2 = requests.get is _ORIG_REQUESTS_GET
         for attempt in range(self.max_request_attempts):
             try:
-                response = requests.get(
-                    url,
-                    headers=headers,
-                    timeout=self.request_timeout,
-                )
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as error:
+                if use_pooled_http2:
+                    response = http_get(
+                        url,
+                        headers=headers,
+                        timeout=self.request_timeout,
+                    )
+                else:
+                    response = requests.get(
+                        url,
+                        headers=headers,
+                        timeout=self.request_timeout,
+                    )
+            except (
+                httpx.TimeoutException,
+                httpx.ConnectError,
+                httpx.RemoteProtocolError,
+                requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError,
+            ) as error:
                 if attempt + 1 < self.max_request_attempts:
                     time.sleep(self.retry_backoff_seconds * (2**attempt))
                     continue
                 raise self._response_error(url, None, f"network error: {error}") from error
-            except requests.exceptions.RequestException as error:
+            except (httpx.HTTPError, requests.exceptions.RequestException) as error:
                 raise self._response_error(url, None, f"request failed: {error}") from error
 
             status_code = response.status_code
@@ -225,7 +247,7 @@ class WebtoonsSource(CommonSource):
 
             try:
                 response.raise_for_status()
-            except requests.exceptions.HTTPError as error:
+            except (httpx.HTTPStatusError, requests.exceptions.HTTPError) as error:
                 raise self._response_error(
                     url,
                     status_code,

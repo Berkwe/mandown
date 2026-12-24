@@ -6,11 +6,10 @@ Source file for manhwaz.com
 import re
 from urllib.parse import urljoin
 
-import requests
 from bs4 import BeautifulSoup
 
 from ..base import BaseChapter, BaseMetadata
-from ..request_utils import USER_AGENT
+from ..request_utils import USER_AGENT, requests
 from .common_source import CommonSource
 
 

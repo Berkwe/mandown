@@ -6,10 +6,10 @@ Source file for kuaikanmanhua.com
 import json
 import re
 
-import requests
 from bs4 import BeautifulSoup
 
 from ..base import BaseChapter, BaseMetadata
+from ..request_utils import requests
 from .common_source import CommonSource
 
 

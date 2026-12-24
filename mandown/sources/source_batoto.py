@@ -7,10 +7,10 @@ import json
 import re
 from typing import cast
 
-import requests
 from bs4 import BeautifulSoup
 
 from ..base import BaseChapter, BaseMetadata
+from ..request_utils import requests
 from .common_source import CommonSource
 
 

@@ -6,11 +6,11 @@ Source file for readcomiconline.li
 import binascii
 import re
 
-import requests
 from bs4 import BeautifulSoup
 
 from ..base import BaseChapter, BaseMetadata
 from ..errors import NoImagesFoundError
+from ..request_utils import requests
 from .common_source import CommonSource
 
 
