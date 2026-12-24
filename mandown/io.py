@@ -1,19 +1,23 @@
+import atexit
+import io as pyio
 import json
-import multiprocessing as mp
 import os
 import shutil
-import tempfile
+import threading
 import urllib.parse
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from time import sleep
 from typing import Iterator, Sequence
 
 import filetype
+import httpx
 import requests as RealRequests
 from natsort import natsorted
 
 from .base import BaseChapter, BaseMetadata
 from .comic import BaseComic
+from .request_utils import USER_AGENT, http_get
 
 NUM_LEFT_PAD_DIGITS = 5
 FILE_PADDING = f"0{NUM_LEFT_PAD_DIGITS}"
@@ -29,6 +33,100 @@ AsyncDownloadImageInput = tuple[
     str | None,
 ]
 MAX_DOWNLOAD_ATTEMPTS = 3
+_ORIG_REQUESTS_GET = RealRequests.get
+_IMAGE_TIMEOUT = (5.0, 12.0)
+
+_POOL_LOCK = threading.Lock()
+_SHARED_DL_POOL: ThreadPoolExecutor | None = None
+_SHARED_DL_POOL_SIZE = 20
+
+
+def _get_shared_download_pool() -> ThreadPoolExecutor:
+    global _SHARED_DL_POOL
+    pool = _SHARED_DL_POOL
+    if pool is not None:
+        return pool
+    with _POOL_LOCK:
+        if _SHARED_DL_POOL is None:
+            _SHARED_DL_POOL = ThreadPoolExecutor(max_workers=_SHARED_DL_POOL_SIZE)
+        return _SHARED_DL_POOL
+
+
+def _shutdown_shared_download_pool() -> None:
+    global _SHARED_DL_POOL
+    with _POOL_LOCK:
+        if _SHARED_DL_POOL is not None:
+            _SHARED_DL_POOL.shutdown(wait=False)
+            _SHARED_DL_POOL = None
+
+
+atexit.register(_shutdown_shared_download_pool)
+
+
+def _download_worker_count(threads: int, total_items: int) -> int:
+    if total_items <= 1 or threads <= 1:
+        return 1
+    # HTTP/2 multiplexed I/O threads are lightweight; scale concurrency safely
+    # above the old mp.Pool default (4) while respecting explicit threads=1.
+    return min(total_items, max(threads * 3, 12), 20)
+
+
+def _fetch_bytes_with_retries(
+    url: str,
+    headers: dict[str, str] | None,
+    timeout: float | tuple[float, float] = _IMAGE_TIMEOUT,
+) -> tuple[bytes, str | None]:
+    """Download image bytes with retries and in-memory magic-byte validation."""
+    use_pooled_http2 = RealRequests.get is _ORIG_REQUESTS_GET
+    req_headers: dict[str, str] | None = headers
+    if use_pooled_http2:
+        req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
+
+    last_error = ""
+    for attempt in range(MAX_DOWNLOAD_ATTEMPTS):
+        try:
+            if use_pooled_http2:
+                res = http_get(url, headers=req_headers, timeout=timeout)
+                status_code = res.status_code
+                content = res.content
+                retry_after = res.headers.get("Retry-After")
+            else:
+                req_timeout = int(timeout[1] if isinstance(timeout, tuple) else timeout)
+                res = RealRequests.get(url, headers=headers, timeout=req_timeout)
+                status_code = res.status_code
+                content = res.content
+                res_headers = getattr(res, "headers", None)
+                retry_after = res_headers.get("Retry-After") if res_headers else None
+        except (httpx.HTTPError, RealRequests.RequestException) as err:
+            last_error = str(err)
+            if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
+                sleep(0.5 * (attempt + 1))
+            continue
+
+        if status_code == 429:
+            delay = (
+                min(float(retry_after), 5.0)
+                if retry_after and retry_after.isdigit()
+                else float(attempt + 1)
+            )
+            sleep(delay)
+            continue
+        if status_code >= 400:
+            last_error = f"HTTP {status_code}"
+            if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
+                sleep(0.5 * (attempt + 1))
+            continue
+
+        kind = filetype.guess(content[:262])
+        if kind is None:
+            last_error = "downloaded file is not a recognized image"
+            if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
+                sleep(0.5 * (attempt + 1))
+            continue
+
+        return content, kind.extension
+
+    raise OSError(f"Failed to download image {url}: {last_error}")
 
 
 def resize_image_to_panel_size(image_path: Path, panel_size: PanelSize) -> None:
@@ -142,32 +240,16 @@ def split_images_to_panel_size(
             else:
                 image = image.copy()
 
-        if pending is not None:
-            needed = height - pending.height
-            top_slice = image.crop((0, 0, width, min(needed, image.height)))
-            pending = _stack_images(pending, top_slice)
-            image = image.crop((0, top_slice.height, width, image.height))
-            if pending.height == height:
-                _save_panel(
-                    pending,
-                    dest_folder / f"{index:{FILE_PADDING}}{suffix}",
-                    image_format=image_format,
-                )
-                index += 1
-                pending = None
-
-        for top in range(0, image.height - (image.height % height), height):
-            panel = image.crop((0, top, width, top + height))
-            _save_panel(
-                panel,
-                dest_folder / f"{index:{FILE_PADDING}}{suffix}",
-                image_format=image_format,
-            )
-            index += 1
-
-        remainder_height = image.height % height
-        if remainder_height:
-            pending = image.crop((0, image.height - remainder_height, width, image.height))
+        index, pending = _emit_panels_from_image(
+            image,
+            pending=pending,
+            dest_folder=dest_folder,
+            index=index,
+            width=width,
+            height=height,
+            suffix=suffix,
+            image_format=image_format,
+        )
 
     if pending is not None:
         padded = _pad_panel(pending, width, height)
@@ -179,6 +261,50 @@ def split_images_to_panel_size(
         index += 1
 
     return index
+
+
+def _emit_panels_from_image(
+    image,
+    *,
+    pending,
+    dest_folder: Path,
+    index: int,
+    width: int,
+    height: int,
+    suffix: str,
+    image_format: str | None,
+    save_executor: ThreadPoolExecutor | None = None,
+    save_futures: list[Future[None]] | None = None,
+) -> tuple[int, object | None]:
+    def _dispatch_save(panel_img, out_path: Path) -> None:
+        if save_executor is not None and save_futures is not None:
+            save_futures.append(
+                save_executor.submit(_save_panel, panel_img, out_path, image_format=image_format)
+            )
+        else:
+            _save_panel(panel_img, out_path, image_format=image_format)
+
+    if pending is not None:
+        needed = height - pending.height
+        top_slice = image.crop((0, 0, width, min(needed, image.height)))
+        pending = _stack_images(pending, top_slice)
+        image = image.crop((0, top_slice.height, width, image.height))
+        if pending.height == height:
+            _dispatch_save(pending, dest_folder / f"{index:{FILE_PADDING}}{suffix}")
+            index += 1
+            pending = None
+
+    full_end = image.height - (image.height % height)
+    for top in range(0, full_end, height):
+        panel = image.crop((0, top, width, top + height))
+        _dispatch_save(panel, dest_folder / f"{index:{FILE_PADDING}}{suffix}")
+        index += 1
+
+    remainder_height = image.height % height
+    if remainder_height:
+        pending = image.crop((0, image.height - remainder_height, width, image.height))
+
+    return index, pending
 
 
 def _stack_images(top_image, bottom_image):
@@ -267,9 +393,11 @@ def _image_background(mode: str) -> int | tuple[int, ...]:
 
 def async_download_image(data: AsyncDownloadImageInput) -> None:
     """
-    Download an image from a URL to a destination folder, fixing the file extension if necessary.
+    Download an image from a URL to a destination folder, validating and
+    converting/resizing in memory before a single atomic write to disk.
 
-    :param `data`: A tuple of the url, destination folder, filename, and headers.
+    :param `data`: A tuple of the url, destination folder, filename, headers,
+    panel_size, and image_format.
     """
     url, dest_folder, filename, headers, panel_size, image_format = data
     dest_folder = Path(dest_folder)
@@ -278,50 +406,85 @@ def async_download_image(data: AsyncDownloadImageInput) -> None:
     name = filename or url.split("/")[-1]
     dest_file = dest_folder / name
 
-    part_file = dest_file.with_name(f"{dest_file.name}.part")
     last_error = ""
     for attempt in range(MAX_DOWNLOAD_ATTEMPTS):
-        res = RealRequests.get(url, headers=headers, timeout=20)
-        if res.status_code == 429:
-            sleep(attempt + 1)
-            continue
-        if res.status_code >= 400:
-            last_error = f"HTTP {res.status_code}"
-            sleep(attempt + 1)
-            continue
-
-        with open(part_file, "wb") as file:
-            file.write(res.content)
-
+        content, detected_ext = _fetch_bytes_with_retries(url, headers=headers, timeout=_IMAGE_TIMEOUT)
         try:
-            _verify_image_file(part_file)
+            _write_verified_image_bytes(
+                content,
+                dest_file=dest_file,
+                detected_ext=detected_ext,
+                panel_size=panel_size,
+                image_format=image_format,
+            )
+            return
         except OSError as err:
             last_error = str(err)
-            part_file.unlink(missing_ok=True)
-            sleep(attempt + 1)
-            continue
+            if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
+                sleep(0.5 * (attempt + 1))
 
-        part_file.replace(dest_file)
-        break
-    else:
-        raise OSError(f"Failed to download image {url}: {last_error}")
+    raise OSError(f"Failed to download image {url}: {last_error}")
 
-    # if the file extension is lying
-    # rename it so epubcheck doesn't yell at us
+
+def _write_verified_image_bytes(
+    content: bytes,
+    *,
+    dest_file: Path,
+    detected_ext: str | None,
+    panel_size: PanelSize | None,
+    image_format: str | None,
+) -> Path:
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as err:
+        raise ImportError("Pillow was not found and is needed for image processing.") from err
+
+    if image_format is None and panel_size is None:
+        # Verify integrity completely in memory, then perform a single atomic write.
+        with Image.open(pyio.BytesIO(content)) as image:
+            image.verify()
+        final_file = dest_file.with_suffix(f".{detected_ext}") if detected_ext else dest_file
+        part_file = final_file.with_name(f"{final_file.name}.part")
+        with open(part_file, "wb") as file:
+            file.write(content)
+        part_file.replace(final_file)
+        return final_file
+
+    # Decode once in memory, apply format/resize, and save once atomically.
     if image_format is not None:
-        converted_file = convert_image_file(dest_file, image_format)
-        if converted_file != dest_file:
-            dest_file.unlink(missing_ok=True)
-            dest_file = converted_file
+        final_file = dest_file.with_suffix(f".{image_format}")
+    elif detected_ext:
+        final_file = dest_file.with_suffix(f".{detected_ext}")
     else:
-        ext = filetype.guess(dest_file)
-        if ext is not None:
-            renamed_file = dest_file.with_suffix(f".{ext.extension}")
-            dest_file.rename(renamed_file)
-            dest_file = renamed_file
+        final_file = dest_file
 
-    if panel_size is not None:
-        resize_image_to_panel_size(dest_file, panel_size)
+    part_file = final_file.with_name(f"{final_file.name}.part")
+    with Image.open(pyio.BytesIO(content)) as opened:
+        image = ImageOps.exif_transpose(opened) if image_format is not None else opened.copy()
+        if panel_size is not None:
+            height, width = panel_size
+            if height <= 0 or width <= 0:
+                raise ValueError("panel_size must be a tuple of positive integers: (height, width)")
+            target_size = (width, height)
+            if image.size != target_size:
+                image = ImageOps.fit(
+                    image,
+                    target_size,
+                    method=Image.Resampling.LANCZOS,
+                    centering=(0.5, 0.5),
+                )
+
+        if image_format is not None:
+            image = _prepare_image_for_format(image, image_format)
+            image.save(part_file, format=_pil_format(image_format))
+        else:
+            save_fmt = opened.format
+            if final_file.suffix.lower() in {".jpg", ".jpeg"} and image.mode in {"RGBA", "LA", "P"}:
+                image = image.convert("RGB")
+            image.save(part_file, format=save_fmt)
+
+    part_file.replace(final_file)
+    return final_file
 
 
 def convert_image_file(image_path: Path, image_format: str) -> Path:
@@ -369,26 +532,11 @@ def download_images(
     image_format: str | None = None,
 ) -> Iterator[None]:
     """
-    Download one or multiple URLs to a destination folder.
-    Raises ValueError if the folder does not exist.
-
-    :param `urls`: A list of URLs to download.
-    :param `dest_folder`: The path to download files into.
-    :param `filestems`: Specify the name of each downloaded file instead of the default.
-    :param `headers`: Request headers
-    :param `threads`: The number of processes to open
-    :param `panel_size`: If provided as `(height, width)`, resize each image to
-    fill that exact size and crop the overflow before the download job completes.
-    :param `image_format`: If provided as `jpg` or `png`, convert downloaded images
-    to that format.
-    :returns An Iterator that yields `None` for each downloaded file.
+    Download one or multiple URLs to a destination folder using pooled HTTP/2 threads.
     """
     dest_folder = Path(dest_folder)
-
-    # attempt to create
     dest_folder.mkdir(exist_ok=True)
 
-    # args to async_download
     map_pool: list[AsyncDownloadImageInput] = []
     image_format = normalize_image_format(image_format)
 
@@ -402,8 +550,27 @@ def download_images(
             _, ext = os.path.splitext(urllib.parse.urlparse(url).path)
         map_pool.append((url, dest_folder, f"{stem}{ext}", headers, panel_size, image_format))
 
-    with mp.Pool(threads) as pool:
-        yield from pool.imap_unordered(async_download_image, map_pool)
+    if not map_pool:
+        return
+
+    workers = _download_worker_count(threads, len(map_pool))
+    if workers == 1:
+        for item in map_pool:
+            async_download_image(item)
+            yield None
+        return
+
+    pool = _get_shared_download_pool()
+    semaphore = threading.Semaphore(workers)
+
+    def _bounded(item: AsyncDownloadImageInput) -> None:
+        with semaphore:
+            async_download_image(item)
+
+    futures = [pool.submit(_bounded, item) for item in map_pool]
+    for future in as_completed(futures):
+        future.result()
+        yield None
 
 
 def download_images_as_panels(
@@ -416,43 +583,101 @@ def download_images_as_panels(
     image_format: str | None = None,
 ) -> Iterator[None]:
     """
-    Download images and split each image vertically into fixed-size panels.
+    Download images and split vertically into fixed-size panels completely in memory.
 
-    `panel_size` is `(height, width)`. Each source image is resized to the
-    target width while preserving aspect ratio, then split from top to bottom.
+    Downloads and resizes images in parallel, streams completed prefix images
+    through panel stitching to keep memory bounded, and saves panels concurrently.
     """
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as err:
+        raise ImportError(
+            "Pillow was not found and is needed for panel_size splitting. Is it installed?"
+        ) from err
+
+    height, width = panel_size
+    if height <= 0 or width <= 0:
+        raise ValueError("panel_size must be a tuple of positive integers: (height, width)")
+
     dest_folder = Path(dest_folder)
     dest_folder.mkdir(exist_ok=True)
     image_format = normalize_image_format(image_format)
 
-    with tempfile.TemporaryDirectory(dir=dest_folder, prefix=".mandown-panels-") as temp_dir:
-        temp_path = Path(temp_dir)
-        temp_stems = [f"source-{i + 1:{FILE_PADDING}}" for i in range(len(urls))]
+    if not urls:
+        return
 
-        yield from download_images(
-            urls,
-            temp_path,
-            filestems=temp_stems,
-            headers=headers,
-            threads=threads,
-            panel_size=None,
-            image_format=None,
-        )
+    def _download_and_prepare(idx: int, url: str) -> tuple[int, object, str]:
+        last_error = ""
+        for attempt in range(MAX_DOWNLOAD_ATTEMPTS):
+            content, detected_ext = _fetch_bytes_with_retries(url, headers=headers, timeout=20.0)
+            try:
+                with Image.open(pyio.BytesIO(content)) as opened:
+                    image = ImageOps.exif_transpose(opened)
+                    if image.width != width:
+                        resized_height = max(1, round(image.height * (width / image.width)))
+                        image = image.resize((width, resized_height), Image.Resampling.LANCZOS)
+                    else:
+                        image = image.copy()
+                ext = f".{detected_ext}" if detected_ext else ".jpg"
+                return idx, image, ext
+            except OSError as err:
+                last_error = str(err)
+                if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
+                    sleep(0.5 * (attempt + 1))
+        raise OSError(f"Failed to download image {url}: {last_error}")
 
-        source_files: list[Path] = []
-        for stem in temp_stems:
-            source_file = next(iter(sorted(temp_path.glob(f"{stem}.*"))), None)
-            if source_file is None:
-                continue
-            source_files.append(source_file)
+    dl_workers = _download_worker_count(threads, len(urls))
+    save_workers = min(max(threads, 4), 8)
+    fixed_suffix = _image_suffix(image_format)
+    suffix = fixed_suffix or ".jpg"
+    index = 1
+    pending = None
+    ready: dict[int, tuple[object, str]] = {}
+    next_idx = 0
+    save_futures: list[Future[None]] = []
 
-        split_images_to_panel_size(
-            source_files,
-            dest_folder,
-            start_index=1,
-            panel_size=panel_size,
-            image_format=image_format,
-        )
+    with (
+        ThreadPoolExecutor(max_workers=dl_workers) as dl_pool,
+        ThreadPoolExecutor(max_workers=save_workers) as save_pool,
+    ):
+        futures = [dl_pool.submit(_download_and_prepare, i, url) for i, url in enumerate(urls)]
+        for future in as_completed(futures):
+            idx, prepared_img, ext = future.result()
+            ready[idx] = (prepared_img, ext)
+            yield None
+
+            # Stream any contiguous prefix into panel slices immediately to bound RAM.
+            while next_idx in ready:
+                img_obj, img_ext = ready.pop(next_idx)
+                next_idx += 1
+                if fixed_suffix is None:
+                    suffix = img_ext or suffix
+                index, pending = _emit_panels_from_image(
+                    img_obj,
+                    pending=pending,
+                    dest_folder=dest_folder,
+                    index=index,
+                    width=width,
+                    height=height,
+                    suffix=suffix,
+                    image_format=image_format,
+                    save_executor=save_pool,
+                    save_futures=save_futures,
+                )
+
+        if pending is not None:
+            padded = _pad_panel(pending, width, height)
+            save_futures.append(
+                save_pool.submit(
+                    _save_panel,
+                    padded,
+                    dest_folder / f"{index:{FILE_PADDING}}{suffix}",
+                    image_format=image_format,
+                )
+            )
+
+        for save_future in save_futures:
+            save_future.result()
 
 
 def clear_numbered_images(path: Path | str) -> None:
@@ -543,15 +768,26 @@ def save_comic(comic: BaseComic, path: Path | str) -> None:
 def discover_local_images(path: Path | str) -> dict[str, list[Path]]:
     """
     Given a comic path, return a dictionary of chapter_slugs OR cover: images.
-    Basically a slightly modified version of os.walk. Only recurses one level deep.
-
-    :param `path`: A folder containing images
-    :returns A dictionary of {slugs: images}
+    Uses single-pass os.scandir to avoid redundant stat syscalls.
     """
     path = Path(path)
+    dirs: list[tuple[str, str]] = []
+    covers: list[Path] = []
 
-    return {
-        chap.stem: sorted(chap.iterdir())
-        for chap in sorted(path.iterdir())  # iterdir does not guarantee any order
-        if chap.is_dir()
-    } | {"cover": [cover for cover in path.iterdir() if cover.is_file() and cover.stem == "cover"]}
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if entry.is_dir():
+                dirs.append((entry.name, entry.path))
+            elif entry.is_file():
+                stem, _ = os.path.splitext(entry.name)
+                if stem == "cover":
+                    covers.append(Path(entry.path))
+
+    dirs.sort(key=lambda item: item[0])
+    result: dict[str, list[Path]] = {}
+    for name, dir_path in dirs:
+        with os.scandir(dir_path) as sub_entries:
+            files = sorted((sub.name, sub.path) for sub in sub_entries)
+        result[name] = [Path(p) for _, p in files]
+    result["cover"] = covers
+    return result

@@ -1,11 +1,11 @@
 # pylint: disable=invalid-name
 
+import os
 import shutil
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Iterator
-
-import comicon
 
 from . import io, sources
 from .base import Progress
@@ -24,7 +24,12 @@ def query(url: str) -> BaseComic:
     :raises `ValueError` if the source is not found.
     """
     adapter = sources.get_class_for(url)(url)
-    return BaseComic(adapter.metadata, adapter.chapters)
+    if getattr(adapter, "parallel_query", False):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            meta_future = pool.submit(lambda: adapter.metadata)
+            chaps_future = pool.submit(lambda: adapter.chapters)
+            return BaseComic(meta_future.result(), chaps_future.result(), source=adapter)
+    return BaseComic(adapter.metadata, adapter.chapters, source=adapter)
 
 
 def search(title: str, source: str | None = None) -> SearchResults:
@@ -122,6 +127,8 @@ def convert_progress(
     if to == ConvertFormats.NONE:
         return
 
+    import comicon
+
     # default to working directory
     dest_folder = Path(dest_folder or ".").resolve()
 
@@ -208,7 +215,11 @@ def convert(
 
 
 def process_progress(
-    comic_path: Path | str, ops: list[ProcessOps], config: ProcessConfig | None = None
+    comic_path: Path | str,
+    ops: list[ProcessOps],
+    config: ProcessConfig | None = None,
+    *,
+    threads: int | None = None,
 ) -> Iterator[str]:
     """
     Process the comic in `comic_path` with `ops` in the order provided.
@@ -216,13 +227,29 @@ def process_progress(
     :param `comic_path`: A folder containing a image folders to process
     :param `ops`: A list of operations to perform on each image
     :param `config`: Options for processing operations
-    :returns An `Iterator` representing a progress bar up to the number of images in the comic.
+    :param `threads`: Number of worker threads (defaults to min(cpu_count, 8))
+    :returns An `Iterator` representing a progress bar up to the number of chapters in the comic.
     """
     data = io.discover_local_images(comic_path)
-    for _, images in data.items():
-        for i in images:
-            Processor(i, config).process(ops)
-        yield "Processing"
+    worker_count = threads if threads is not None else min(os.cpu_count() or 4, 8)
+
+    def _process_one(image_path: Path) -> None:
+        with Processor(image_path, config) as proc:
+            proc.process(ops)
+
+    if worker_count <= 1:
+        for _, images in data.items():
+            for img_path in images:
+                _process_one(img_path)
+            yield "Processing"
+        return
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        for _, images in data.items():
+            if images:
+                for _ in pool.map(_process_one, images):
+                    pass
+            yield "Processing"
 
 
 def process(
@@ -296,120 +323,139 @@ def download_progress(
     # save metadata json
     io.save_comic(comic, full_path)
 
-    # cover
-    if comic.metadata.cover_art:
-        for _ in io.download_images(
-            [comic.metadata.cover_art],
-            full_path,
-            filestems=["cover"],
-            headers=comic.source.headers,
-            image_format=image_format,
-        ):
-            pass
+    # Overlap cover download and chapter image-URL prefetching in a small pool.
+    chapters = comic.chapters
+    prefetch_depth = 2
+    with ThreadPoolExecutor(max_workers=prefetch_depth + 1) as prefetch_pool:
+        cover_future: Future[None] | None = None
+        if comic.metadata.cover_art:
+            def _download_cover() -> None:
+                for _ in io.download_images(
+                    [comic.metadata.cover_art],
+                    full_path,
+                    filestems=["cover"],
+                    headers=comic.source.headers,
+                    image_format=image_format,
+                ):
+                    pass
 
-    # for each chapter
-    for i, chap in enumerate(comic.chapters):
-        yield chap.title
-        image_urls = comic.get_chapter_image_urls(chap)
-        chapter_path = full_path / chap.slug
-        chapter_path.mkdir(exist_ok=True)
-        if main_progress is not None:
-            main_progress.total = len(comic.chapters)
-            main_progress.current = i
-            main_progress.progress = (
-                round((100 / main_progress.total * main_progress.current), 1)
-                if main_progress.total
-                else 0
-            )
-            if progress_callback is not None:
-                progress_callback()
-        # expect that they're named by numbers only
-        skip_images: set[int] = set()
-        if panel_size is not None:
-            io.clear_numbered_images(chapter_path)
-        elif only_download_missing:
-            for file in chapter_path.iterdir():
-                if file.stem == file.stem.rjust(io.NUM_LEFT_PAD_DIGITS, "0"):
-                    try:
-                        skip_images.add(int(file.stem))
-                    except ValueError:
-                        # expected if not an image file
-                        pass
+            cover_future = prefetch_pool.submit(_download_cover)
 
-        if not image_urls:
-            # move to next chapter if there's nothing to download for this one
-            continue
+        url_futures: dict[int, Future[list[str]]] = {}
+        for idx in range(min(prefetch_depth, len(chapters))):
+            url_futures[idx] = prefetch_pool.submit(comic.get_chapter_image_urls, chapters[idx])
 
-        if len(skip_images) == len(image_urls):
-            continue
+        if cover_future is not None:
+            cover_future.result()
 
-        # name them 00001.png, 00002.png, etc
-        # skipping ones that already exist
-        try:
-            processed_image_urls, filestems = zip(
-                *(
-                    (link, str(i).rjust(io.NUM_LEFT_PAD_DIGITS, "0"))
-                    for i, link in enumerate(image_urls, start=1)
-                    if i not in skip_images
-                ),
-                strict=False,
-            )
-        except ValueError:
-            # ValueError is raised when `zip` is given no arguments and thus
-            # no images to download
-            processed_image_urls, filestems = [], []
-
-            raise ChapterImageCountMismatchError(
-                "There are more images in the filesystem than in present in the chapter index."
-                " You should never see this message."
-            ) from None
-
-        chapter_path = full_path / chap.slug
-        if chapter_progress is not None:
-            chapter_progress.total = len(processed_image_urls)
-        image_downloader = (
-            io.download_images_as_panels(
-                processed_image_urls,
-                chapter_path,
-                headers=comic.source.headers,
-                threads=threads,
-                panel_size=panel_size,
-                image_format=image_format,
-            )
-            if panel_size is not None
-            else io.download_images(
-                processed_image_urls,
-                chapter_path,
-                headers=comic.source.headers,
-                filestems=filestems,
-                threads=threads,
-                panel_size=None,
-                image_format=image_format,
-            )
-        )
-        for _ in image_downloader:
-            if chapter_progress is not None:
-                chapter_progress.current += 1
-                chapter_progress.progress = (
-                    round(((100 / chapter_progress.total) * chapter_progress.current), 1)
-                    if chapter_progress.total
+        # for each chapter
+        for i, chap in enumerate(chapters):
+            yield chap.title
+            next_prefetch = i + prefetch_depth
+            if next_prefetch < len(chapters) and next_prefetch not in url_futures:
+                url_futures[next_prefetch] = prefetch_pool.submit(
+                    comic.get_chapter_image_urls, chapters[next_prefetch]
+                )
+            image_urls = url_futures.pop(i).result()
+            chapter_path = full_path / chap.slug
+            chapter_path.mkdir(exist_ok=True)
+            if main_progress is not None:
+                main_progress.total = len(chapters)
+                main_progress.current = i
+                main_progress.progress = (
+                    round((100 / main_progress.total * main_progress.current), 1)
+                    if main_progress.total
                     else 0
                 )
                 if progress_callback is not None:
                     progress_callback()
-        if chapter_progress is not None:
-            chapter_progress.current = 0
-            chapter_progress.progress = 0
-            chapter_progress.total = 0
+            # expect that they're named by numbers only
+            skip_images: set[int] = set()
+            if panel_size is not None:
+                io.clear_numbered_images(chapter_path)
+            elif only_download_missing:
+                for file in chapter_path.iterdir():
+                    if file.stem == file.stem.rjust(io.NUM_LEFT_PAD_DIGITS, "0"):
+                        try:
+                            skip_images.add(int(file.stem))
+                        except ValueError:
+                            # expected if not an image file
+                            pass
 
-        # check if every image was downloaded
-        expected_count = len(processed_image_urls) if panel_size is None else None
-        image_count = len([f for f in chapter_path.iterdir() if f.is_file()])
-        if expected_count is not None and (count := image_count) != expected_count:
-            if raise_on_failed_download:
-                raise ImageDownloadError(
-                    f"Failed to download {len(processed_image_urls) - count} images"
+            if not image_urls:
+                # move to next chapter if there's nothing to download for this one
+                continue
+
+            if len(skip_images) == len(image_urls):
+                continue
+
+            # name them 00001.png, 00002.png, etc
+            # skipping ones that already exist
+            try:
+                processed_image_urls, filestems = zip(
+                    *(
+                        (link, str(idx).rjust(io.NUM_LEFT_PAD_DIGITS, "0"))
+                        for idx, link in enumerate(image_urls, start=1)
+                        if idx not in skip_images
+                    ),
+                    strict=False,
                 )
+            except ValueError:
+                # ValueError is raised when `zip` is given no arguments and thus
+                # no images to download
+                processed_image_urls, filestems = [], []
+
+                raise ChapterImageCountMismatchError(
+                    "There are more images in the filesystem than in present in the chapter index."
+                    " You should never see this message."
+                ) from None
+
+            chapter_path = full_path / chap.slug
+            if chapter_progress is not None:
+                chapter_progress.total = len(processed_image_urls)
+            image_downloader = (
+                io.download_images_as_panels(
+                    processed_image_urls,
+                    chapter_path,
+                    headers=comic.source.headers,
+                    threads=threads,
+                    panel_size=panel_size,
+                    image_format=image_format,
+                )
+                if panel_size is not None
+                else io.download_images(
+                    processed_image_urls,
+                    chapter_path,
+                    headers=comic.source.headers,
+                    filestems=filestems,
+                    threads=threads,
+                    panel_size=None,
+                    image_format=image_format,
+                )
+            )
+            for _ in image_downloader:
+                if chapter_progress is not None:
+                    chapter_progress.current += 1
+                    chapter_progress.progress = (
+                        round(((100 / chapter_progress.total) * chapter_progress.current), 1)
+                        if chapter_progress.total
+                        else 0
+                    )
+                    if progress_callback is not None:
+                        progress_callback()
+            if chapter_progress is not None:
+                chapter_progress.current = 0
+                chapter_progress.progress = 0
+                chapter_progress.total = 0
+
+            # check if every image was downloaded
+            expected_count = len(processed_image_urls) if panel_size is None else None
+            image_count = len([f for f in chapter_path.iterdir() if f.is_file()])
+            if expected_count is not None and (count := image_count) != expected_count:
+                if raise_on_failed_download:
+                    raise ImageDownloadError(
+                        f"Failed to download {len(processed_image_urls) - count} images"
+                    )
     if main_progress is not None:
         main_progress.current = main_progress.total
         main_progress.progress = 100

@@ -75,12 +75,28 @@ class Processor(ProcessContainer):
 
         super().__init__(config)
         self.image_path = Path(image_path)
-        self._image = Image.open(self.image_path)
+        self._opened_image = Image.open(self.image_path)
+        self._image = self._opened_image
         self.is_modified = False
 
         # WARN: dangerous if there are multiple types of operations
         # that would add new image files to be written
         self.new_images: list[Image.Image] = []
+
+    def close(self) -> None:
+        """Close the underlying opened image handle to prevent FD leaks."""
+        if getattr(self, "_opened_image", None) is not None:
+            try:
+                self._opened_image.close()
+            except Exception:
+                pass
+            self._opened_image = None  # type: ignore[assignment]
+
+    def __enter__(self) -> "Processor":
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()
 
     @property
     def image(self) -> Image.Image:
@@ -182,3 +198,4 @@ class Processor(ProcessContainer):
         if self.is_modified or output_op:
             # only write to disk if something has actually changed
             self.write(filename, output_op)
+        self.close()

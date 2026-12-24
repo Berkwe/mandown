@@ -12,6 +12,7 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -19,19 +20,30 @@ from typing import Any
 SCHEMA_VERSION = 1
 DEFAULT_TTL = 30 * 24 * 60 * 60
 _LOCKS = [threading.RLock() for _ in range(64)]
+_DEFAULT_CACHE_LOCK = threading.Lock()
+_DEFAULT_CACHES: dict[Path, "JevCache"] = {}
 
 
 def comparison_lock(key: str):
     return _LOCKS[int(key[:8], 16) % len(_LOCKS)]
 
 
-def default_cache() -> JevCache | None:
+def default_cache() -> "JevCache | None":
     """MANDOWN_JEV_CACHE=off disables caching; otherwise it is an SQLite path."""
     configured = os.environ.get("MANDOWN_JEV_CACHE")
     if configured == "off":
         return None
     root = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
-    return JevCache(Path(configured) if configured else root / "mandown" / "jev.sqlite3")
+    target = Path(configured) if configured else root / "mandown" / "jev.sqlite3"
+    cached = _DEFAULT_CACHES.get(target)
+    if cached is not None:
+        return cached
+    with _DEFAULT_CACHE_LOCK:
+        cached = _DEFAULT_CACHES.get(target)
+        if cached is None:
+            cached = JevCache(target)
+            _DEFAULT_CACHES[target] = cached
+        return cached
 
 
 class JevCache:
@@ -40,20 +52,59 @@ class JevCache:
             raise ValueError("Cache TTL must be positive and finite")
         self.path = Path(path)
         self.ttl = ttl
+        self._local = threading.local()
+        self._conns: list[sqlite3.Connection] = []
+        self._conns_lock = threading.Lock()
+        self._finalizer = weakref.finalize(self, self._close_all, self._conns)
+
+    @staticmethod
+    def _close_all(conns: list[sqlite3.Connection]) -> None:
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        conns.clear()
+
+    def _get_connection(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        inode: int | None = getattr(self._local, "inode", None)
+        if conn is not None:
+            try:
+                cur_inode = self.path.stat().st_ino
+                if cur_inode == inode:
+                    return conn
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=5)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        with conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS scores "
+                "(key TEXT PRIMARY KEY, probability REAL, model TEXT, created REAL)"
+            )
+        self._local.conn = conn
+        try:
+            self._local.inode = self.path.stat().st_ino
+        except OSError:
+            self._local.inode = None
+        with self._conns_lock:
+            self._conns.append(conn)
+        return conn
 
     @contextmanager
     def _connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=5)
-        try:
-            with connection:
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS scores "
-                    "(key TEXT PRIMARY KEY, probability REAL, model TEXT, created REAL)"
-                )
-                yield connection
-        finally:
-            connection.close()
+        connection = self._get_connection()
+        with connection:
+            yield connection
 
     @staticmethod
     def _valid(row: dict[str, Any]) -> bool:
@@ -72,10 +123,10 @@ class JevCache:
         )
 
     def get(self, key: str) -> dict[str, Any] | None:
-        with self._connect() as connection:
-            record = connection.execute(
-                "SELECT probability, model, created FROM scores WHERE key=?", (key,)
-            ).fetchone()
+        connection = self._get_connection()
+        record = connection.execute(
+            "SELECT probability, model, created FROM scores WHERE key=?", (key,)
+        ).fetchone()
         if record is None:
             return None
         row = dict(zip(("probability", "model", "created"), record))

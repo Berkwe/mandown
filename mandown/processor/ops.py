@@ -99,13 +99,14 @@ class ProcessContainer:
 
     def trim_borders(self, image: Image.Image) -> Image.Image | None:
         """
-        Trim the borders of the image.
+        Trim the borders of the image using fast single-channel bounding-box detection.
         """
-        bg = Image.new(image.mode, image.size, image.getpixel((0, 0)))
-        diff = ImageChops.difference(image, bg)
+        gray = image if image.mode == "L" else image.convert("L")
+        bg = Image.new("L", gray.size, gray.getpixel((0, 0)))
+        diff = ImageChops.difference(gray, bg)
         diff = ImageChops.add(diff, diff, 2.0, -100)
         bbox = diff.getbbox()
-        if bbox:
+        if bbox and bbox != (0, 0, image.width, image.height):
             return image.crop(bbox)
         return None
 

@@ -1,8 +1,9 @@
 from enum import Enum
 from pathlib import Path
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator
 
-import comicon
+if TYPE_CHECKING:
+    import comicon
 
 
 class ConvertFormats(str, Enum):
@@ -19,8 +20,10 @@ class ConvertFormats(str, Enum):
 
 
 def convert_one(
-    comic: comicon.Comic, comic_path: Path, to: ConvertFormats, dest_folder: Path
+    comic: "comicon.Comic", comic_path: Path, to: ConvertFormats, dest_folder: Path
 ) -> Iterator[str | int]:
+    import comicon
+
     # save comicon.json
     (comic_path / comicon.cirtools.IR_DATA_FILE).write_text(comic.to_json())
 

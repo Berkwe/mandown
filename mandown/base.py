@@ -1,8 +1,57 @@
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
-from comicon import SLUGIFY_ARGS
 from slugify import slugify
+
+# Matches comicon.SLUGIFY_ARGS verbatim without eagerly importing comicon/pypdf/ebooklib.
+SLUGIFY_ARGS: dict[str, Any] = {
+    "allow_unicode": True,
+    "regex_pattern": r'["<:\?\*\|/>\\]+',
+    "replacements": [
+        [":", ";"],
+        ["/", ""],
+        ["?", ""],
+        ["*", "x"],
+        ["|", ""],
+        ["<", ""],
+        [">", ""],
+        ['"', ""],
+        ["!", ""],
+        ["'", "`"],
+    ],
+    "lowercase": False,
+}
+
+
+_SLUG_TRANS = str.maketrans(
+    {
+        ":": ";",
+        "/": "",
+        "?": "",
+        "*": "x",
+        "|": "",
+        "<": "",
+        ">": "",
+        '"': "",
+        "!": "",
+        "'": "`",
+    }
+)
+
+
+def _fast_slugify(text: str) -> str:
+    if (
+        text.isascii()
+        and "&" not in text
+        and "<" not in text
+        and ">" not in text
+        and "\\" not in text
+    ):
+        cleaned = text.translate(_SLUG_TRANS).strip()
+        if not cleaned or (cleaned[0] != "-" and cleaned[-1] != "-"):
+            return cleaned
+    return slugify(text, **SLUGIFY_ARGS).strip()
 
 
 @dataclass
@@ -34,7 +83,7 @@ class BaseMetadata:
     title_slug: str = ""
 
     def __post_init__(self) -> None:
-        self.title_slug = slugify(self.title, **SLUGIFY_ARGS).strip()
+        self.title_slug = _fast_slugify(self.title)
 
     def asdict(self) -> dict[str, str | list[str]]:
         """
@@ -68,7 +117,7 @@ class BaseChapter:
 
     def __post_init__(self) -> None:
         if not self.slug:
-            self.slug = slugify(self.title, **SLUGIFY_ARGS).strip()
+            self.slug = _fast_slugify(self.title)
 
     def asdict(self) -> dict:
         """
@@ -102,7 +151,10 @@ class BaseChapter:
         Given a list of chapters, prefix their slugs with their index in the list if they are not
         already sorted. This is useful for sorting chapters in a comic.
         """
-        if sorted(chapters, key=lambda c: c.slug) == chapters:
+        if len(chapters) <= 1:
+            return
+        slugs = [c.slug for c in chapters]
+        if slugs == sorted(slugs):
             # already sorted, no need to prefix
             return
         for i, chapter in enumerate(chapters, start=1):

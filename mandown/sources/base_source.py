@@ -25,6 +25,7 @@ class BaseSource:
     name = "Source name goes here"
     domains = ["Source domains goes here"]
     headers: dict[str, str] = {}
+    parallel_query: bool = False
 
     _metadata: BaseMetadata | None = None
     _chapters: list[BaseChapter] = []
@@ -71,11 +72,16 @@ class BaseSource:
         chapters = self._fetch_chapter_list()
 
         chapter_dupes = defaultdict[str, int](lambda: 1)  # slug -> count
-        for i, c in enumerate(chapters):  # this is O(n^2) but n is small
-            if any(c.slug == x.slug or c.title == x.title for x in chapters[:i]):
-                chapter_dupes[c.slug] += 1
-                c.slug = f"{c.slug}-{chapter_dupes[c.slug]}"
-                c.title = f"{c.title} ({chapter_dupes[c.slug]})"
+        seen_slugs: set[str] = set()
+        seen_titles: set[str] = set()
+        for c in chapters:
+            if c.slug in seen_slugs or c.title in seen_titles:
+                base_slug = c.slug
+                chapter_dupes[base_slug] += 1
+                c.slug = f"{base_slug}-{chapter_dupes[base_slug]}"
+                c.title = f"{c.title} ({chapter_dupes[base_slug]})"
+            seen_slugs.add(c.slug)
+            seen_titles.add(c.title)
 
         return chapters
 
