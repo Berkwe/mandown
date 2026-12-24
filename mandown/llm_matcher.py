@@ -25,6 +25,8 @@ from .request_utils import get_http_client
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_VENICE_BASE_URL = "https://api.venice.ai/api/v1"
+DEFAULT_VENICE_MODEL = "deepseek-v4-1-flash-1214"
 OPENAI_CACHE_SCHEMA = 1
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.S)
@@ -96,9 +98,46 @@ class OpenAICompatConfig:
             timeout=timeout,
         )
 
+    @classmethod
+    def for_venice(
+        cls,
+        *,
+        api_key: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        timeout: float = 60.0,
+    ) -> "OpenAICompatConfig":
+        """Build an OpenAICompatConfig preconfigured for Venice AI (`VENICE_API_KEY`)."""
+        resolved_base = (
+            base_url
+            or os.environ.get("MANDOWN_VENICE_BASE_URL")
+            or DEFAULT_VENICE_BASE_URL
+        ).strip()
+        resolved_key = (
+            api_key
+            if api_key is not None
+            else (
+                os.environ.get("MANDOWN_VENICE_API_KEY")
+                or os.environ.get("VENICE_API_KEY")
+                or ""
+            )
+        ).strip()
+        resolved_model = (
+            model
+            or os.environ.get("MANDOWN_VENICE_MODEL")
+            or os.environ.get("VENICE_MODEL")
+            or DEFAULT_VENICE_MODEL
+        ).strip()
+        return cls(
+            base_url=resolved_base,
+            api_key=resolved_key,
+            model=resolved_model,
+            timeout=timeout,
+        )
+
 
 def openai_api_keys(config: OpenAICompatConfig | None = None) -> list[str]:
-    """Return configured OpenAI-compatible API keys for log redaction."""
+    """Return configured OpenAI-compatible and Venice API keys for log redaction."""
     keys: list[str] = []
     if config is not None and config.api_key:
         keys.append(config.api_key)
@@ -106,6 +145,8 @@ def openai_api_keys(config: OpenAICompatConfig | None = None) -> list[str]:
         "MANDOWN_OPENAI_API_KEY",
         "MANDOWN_OPENAI_API_KEY_FALLBACK",
         "OPENAI_API_KEY",
+        "MANDOWN_VENICE_API_KEY",
+        "VENICE_API_KEY",
     ):
         value = os.environ.get(name, "").strip()
         if value and value not in keys:
