@@ -13,11 +13,12 @@ Mandown is a comic downloader and a CBZ, EPUB, MOBI, and/or PDF converter. It al
 
 - Download comics from [supported sites](#supported-sites)
   - Supports downloading a range of chapters
-  - Supports multithreaded downloading
-- Search manga metadata through AniList
+  - Pooled HTTP/2 downloads, chapter URL prefetching, and in-memory image validation/panel splitting
+- Search manga metadata through AniList (default)
   - Lightweight cards, paginated results, and on-demand details
-  - Resolver-ready MangaDex, WEBTOON, and Naver external links
-- Process downloaded images
+  - Resolver-ready MangaDex, WEBTOON, Naver, Tapas, and Delitoon (DE/FR) external links
+  - Optional flag-gated catalog search across MangaDex, Tapas, Delitoon (DE/FR), and Turkish sources
+- Process downloaded images in parallel
   - Rotate or split double-page spreads
   - Trim borders
   - Resize images
@@ -38,6 +39,14 @@ Search AniList when you do not already know a supported series URL:
 ```
 mandown search "Solo Leveling"
 mandown search "Solo Leveling" --details --external-links
+```
+
+AniList is the default search backend. To search optional catalog providers directly (or enable them during source discovery), pass `--provider` / `--providers`:
+
+```
+mandown search "solo" --provider tr --limit 5
+mandown search "solo leveling" --provider tapas,delitoon_de --limit 5
+mandown sources 105398 --providers tr
 ```
 
 The CLI returns 10 results by default and accepts `--page` and `--limit`.
@@ -115,6 +124,15 @@ To request a new site, please file a [new issue](https://github.com/potatoeggy/m
 - <https://mangadex.org>
 - <https://readcomiconline.li>
 - <https://www.kuaikanmanhua.com>
+- <https://tapas.io> (public/free episodes)
+- <https://www.delitoon.de> (public/free episodes)
+- <https://www.delitoon.com> (public/free episodes)
+- <https://tortugaceviri.com>
+- <https://mangawow.org>
+- <https://merlinscans.org>
+- <https://mangaokutr.com.tr>
+- <https://uzaymanga.com>
+- <https://trmanga.com>
 
 ## Basic library usage
 
@@ -178,9 +196,12 @@ mandown sources 105398 --threshold 54 --candidate-limit 3 --json
 ```
 
 The second command trusts AniList external links and searches MangaDex only when
-its link is missing. Naver/WEBTOON are external-link-only. Set
-`JEVMODEL_API_KEY` (and optional fallback keys) in the environment for uncertain
-JEV candidates; direct links and exact identity matches need no key.
+its link is missing. Naver/WEBTOON are external-link-only by default, and
+additional providers (`tapas`, `delitoon_de`, `delitoon_fr`, `tr` / individual
+Turkish providers, or `all`) can be opted in with `--providers` or
+`MANDOWN_SEARCH_PROVIDERS`. Set `JEVMODEL_API_KEY` (and optional fallback keys)
+in the environment for uncertain JEV candidates; direct links and exact identity
+matches need no key.
 See [the source discovery API](docs/python_api.md#search_sourcesanilist_id--threshold540-candidate_limit3).
 
 ### Persistent Jev comparison cache
